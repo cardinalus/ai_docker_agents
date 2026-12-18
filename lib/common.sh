@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# lib/common.sh — shared library for the agent stack scripts.
+#
+# Sourced, never executed directly. Safe to source multiple times
+# (double-source guard via AGENT_STACK_COMMON_SOURCED).
+# This library does NOT set -euo pipefail (executables do that) and does
+# NOT source the models catalog or any other lib.
+#
+# bash 3.2 compatible (macOS): no declare -A, no ${var,,}, no mapfile.
+
+# --- Double-source guard ----------------------------------------------------
+if [ -n "${AGENT_STACK_COMMON_SOURCED:-}" ]; then
+  return 0
+fi
+AGENT_STACK_COMMON_SOURCED=1
+
+# --- Constants ---------------------------------------------------------------
+LABEL_SESSION="agent-session=true"
+LABEL_MODEL="agent-model"
+LABEL_PROJECT="agent-project"
+
+VOL_SHARED="agent-shared"
+
+# Idle-shutdown threshold (seconds) and splash readiness timeout (seconds);
+# both overridable from the environment.
+IDLE_SHUTDOWN_SEC="${IDLE_SHUTDOWN_SEC:-180}"
+SPLASH_READY_TIMEOUT="${SPLASH_READY_TIMEOUT:-600}"
+
+SPLASH_LOG="${TMPDIR:-/tmp}/splash-serve.log"
+SPLASH_BASE_URL="http://127.0.0.1"
+
+# --- Logging -----------------------------------------------------------------
+die() {
+  printf '❌ %s\n' "$1" >&2
+  exit 1
+}
+
+info() {
+  printf 'ℹ️  %s\n' "$1"
+}
+
+warn() {
+  printf '⚠️  %s\n' "$1" >&2
+}
+
+# --- HTTP --------------------------------------------------------------------
+# Single curl wrapper: one place to mock in tests.
+# Usage: http_get <url> <timeout_sec>
+http_get() {
+  curl -sf -m "$2" "$1"
+}
+
+# --- .env parsing (DATA, never code) ------------------------------------------
+# parse_env_file <src_env> <dst_secrets>
+#
+# HARD parser: never sources/evals the input. Reads line by line; skips blank
+# lines and lines starting with '#'. Splits on the FIRST '='. Key must match
+# [A-Za-z_][A-Za-z0-9_]*. Keys on the deny-list (PATH, HOME, SHELL, USER,
+# TMPDIR, IFS, BASH_ENV, LD_PRELOAD, LD_LIBRARY_PATH, DYLD_* prefix) are
+# rejected. Values must contain printable characters only (no newline —
+# guaranteed by line-based reading). Invalid lines are skipped with a warning
+# that names the KEY ONLY (never the value — values may be secret).
+# Valid pairs accumulate into a temp file created in the SAME directory as
+# dst; the temp file is chmod 600 BEFORE mv (chmod-before-mv), so dst never
+# exists with open permissions. Missing src file → die.
+parse_env_file() {
+  local src="$1" dst="$2"
+  local dst_dir tmp line key val lineno=0
+
+  if [ ! -f "$src" ]; then
+    die "Не знайдено файл .env: $src"
+  fi
+
+  dst_dir="$(dirname "$dst")"
+  mkdir -p "$dst_dir"
+  tmp="$(mktemp "$dst_dir/.secrets.XXXXXX")"
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    # Tolerate CRLF (file may have been edited on another OS)
+    line="${line%$'\r'}"
+
+    # Blank lines and comments — skip silently
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+
+    # Must contain '=' at all
+    case "$line" in
+      *=*) ;;
+      *)
+        # Do NOT print the line: it may contain a secret value
+        warn "Файл $src, рядок $lineno: невалідний рядок (очікувався формат KEY=VALUE), пропущено"
+        continue
+        ;;
+    esac
+
+    # Split on FIRST '='
+    key="${line%%=*}"
+    val="${line#*=}"
+
+    # Key charset check (warn with the KEY NAME ONLY — never the value)
+    if ! [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      warn "Файл $src, рядок $lineno: недійсне ім'я змінної '$key', рядок пропущено"
+      continue
+    fi
+
+    # Deny-list: exact names and DYLD_* prefix
+    case "$key" in
+      PATH|HOME|SHELL|USER|TMPDIR|IFS|BASH_ENV|LD_PRELOAD|LD_LIBRARY_PATH)
+        warn "Файл $src, рядок $lineno: $key у deny-list (системна змінна), пропущено"
+        continue
+        ;;
+      DYLD_*)
+        warn "Файл $src, рядок $lineno: $key у deny-list (префікс DYLD_), пропущено"
+        continue
+        ;;
+    esac
+
+    # Value: printable characters only (no newline possible here — line read)
+    case "$val" in
+      *[![:print:]]*)
+        # Print the KEY NAME ONLY — the value may be secret
+        warn "Файл $src, рядок $lineno: $key — значення з забороненими символами, пропущено"
+        continue
+        ;;
+    esac
+
+    printf '%s=%s\n' "$key" "$val" >> "$tmp"
+  done < "$src"
+
+  # chmod BEFORE mv: dst never exists with open permissions.
+  # On any failure the temp file (which may hold secrets) is removed.
+  if ! chmod 600 "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv "$tmp" "$dst"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# env_file_flag <secrets_file>
+# Echoes `--env-file <secrets_file>` if the file exists and has at least one
+# non-comment, non-blank line; otherwise echoes nothing. Launchers pass this
+# into docker run, so secret VALUES never appear in ps output.
+env_file_flag() {
+  local f="$1"
+  [ -f "$f" ] || return 0
+  # Any line that is not blank and not a comment?
+  if grep -Eqv '^(#|$)' "$f"; then
+    printf -- '--env-file %s\n' "$f"
+  fi
+}
+
+# --- Ownership markers in the shared volume -----------------------------------
+# Marker file name (relative to the volume mount point).
+marker_file() {
+  printf 'splash-%s.owner\n' "$1"
+}
+
+# marker_write <port> <pid> <start_ts> <model_id>
+# Writes 4 lines (pid=, start_ts=, port=, model=) via a helper container.
+# Values are passed as positional args to sh (no shell quoting games).
+marker_write() {
+  local port="$1" pid="$2" start_ts="$3" model_id="$4" name
+  name="$(marker_file "$port")"
+  docker run --rm -v "$VOL_SHARED":/s alpine sh -c \
+    'printf "pid=%s\nstart_ts=%s\nport=%s\nmodel=%s\n" "$1" "$2" "$3" "$4" > "/s/$5"' \
+    sh "$pid" "$start_ts" "$port" "$model_id" "$name"
+}
+
+# marker_read <port>
+# Prints marker contents to stdout; rc 0 if it exists, rc 1 if not.
+marker_read() {
+  local port="$1" name
+  name="$(marker_file "$port")"
+  docker run --rm -v "$VOL_SHARED":/s alpine sh -c \
+    'if [ -f "/s/$1" ]; then cat "/s/$1"; else exit 1; fi' \
+    sh "$name"
+}
+
+# marker_remove <port>
+# rm -f via helper container; always rc 0.
+marker_remove() {
+  local port="$1" name
+  name="$(marker_file "$port")"
+  docker run --rm -v "$VOL_SHARED":/s alpine sh -c \
+    'rm -f "/s/$1"' \
+    sh "$name" || :
+  return 0
+}
+
+# marker_get_field <port> <field>
+# Prints the value of the pid=/start_ts=/port=/model= line; empty output
+# (rc 0) if there is no marker.
+marker_get_field() {
+  local port="$1" field="$2" content line
+  if ! content="$(marker_read "$port")"; then
+    printf ''
+    return 0
+  fi
+  line="$(printf '%s\n' "$content" | grep "^${field}=" | head -n 1)"
+  printf '%s' "${line#*=}"
+}
+
+# marker_read_all <port>
+# ONE container launch prints all marker fields at once (pid=, start_ts=,
+# port=, model= lines). Empty output (rc 0) if there is no marker.
+marker_read_all() {
+  local port="$1" name
+  name="$(marker_file "$port")"
+  docker run --rm -v "$VOL_SHARED":/s alpine sh -c \
+    'if [ -f "/s/$1" ]; then cat "/s/$1"; fi' \
+    sh "$name" || :
+  return 0
+}
+
+# --- Misc ---------------------------------------------------------------------
+# ts_now — echoes current epoch seconds.
+ts_now() {
+  date +%s
+}

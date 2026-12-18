@@ -1,0 +1,14 @@
+# Secrets / local config
+.env
+
+# Backups created by install/uninstall scripts
+*.bak
+
+# macOS
+.DS_Store
+
+# Python / uv leftovers
+.venv/
+
+# JetBrains IDE
+.idea/

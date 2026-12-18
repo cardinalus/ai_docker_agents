@@ -1,0 +1,708 @@
+#!/usr/bin/env bash
+# tests/run.sh — offline test harness for the agent stack libs.
+# Run from the repo root:  bash tests/run.sh
+# Exits non-zero if any assertion fails. All tests run against the mocks in
+# tests/mock_docker.sh — no real docker/splash/curl/network is used.
+# bash 3.2 compatible: no declare -A, no ${var,,}, no mapfile.
+
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Mock framework (no side effects until mock_setup is called).
+. "$ROOT/tests/mock_docker.sh"
+# Libraries under test. lifecycle.sh pulls in splash.sh -> common.sh and
+# catalog/models.conf through its own sourcing chain.
+. "$ROOT/lib/lifecycle.sh"
+
+# --- Assertion helpers --------------------------------------------------------
+
+PASSED=0
+FAILED=0
+FAILED_NAMES=""
+
+_assert_fail() {
+  FAILED=$((FAILED + 1))
+  FAILED_NAMES="${FAILED_NAMES:+$FAILED_NAMES, }$3"
+  printf '  ✗ %s\n' "$3" >&2
+  printf '    очікувалось: %s\n    отримано:     %s\n' "$2" "$1" >&2
+}
+
+# assert_eq <actual> <expected> <name>
+assert_eq() {
+  if [ "$1" = "$2" ]; then
+    PASSED=$((PASSED + 1))
+  else
+    _assert_fail "$1" "$2" "$3"
+  fi
+}
+
+# assert_rc <rc> <expected> <name>
+assert_rc() {
+  if [ "$1" = "$2" ]; then
+    PASSED=$((PASSED + 1))
+  else
+    _assert_fail "$1" "$2" "$3"
+  fi
+}
+
+# assert_contains <haystack> <needle> <name>
+assert_contains() {
+  case "$1" in
+    *"$2"*) PASSED=$((PASSED + 1)) ;;
+    *) _assert_fail "$1" "*$2*" "$3" ;;
+  esac
+}
+
+# file_perms <path> — prints octal perms; GNU stat first, BSD fallback.
+file_perms() {
+  stat -c '%a' "$1" 2>/dev/null && return 0
+  stat -f '%Lp' "$1"
+}
+
+# pid_start_ts <pid> — epoch seconds matching the process start time, so the
+# PID-reuse guard in stop_splash (ps lstart vs marker start_ts) sees equal
+# timestamps. If ps is unavailable the guard is skipped by stop_splash itself
+# (empty lstart), so ts_now is a safe fallback.
+pid_start_ts() {
+  _pid="$1"
+  _lstart="$(ps -o lstart= -p "$_pid" 2>/dev/null)" || _lstart=""
+  if [ -z "$_lstart" ]; then
+    ts_now
+    return 0
+  fi
+  date -d "$_lstart" +%s 2>/dev/null && return 0
+  date -j -f '%a %b %e %T %Y' "$_lstart" +%s 2>/dev/null
+}
+
+# start_mock_splash <port> — launches the mock splash stub in the background
+# and echoes its PID; waits until the stub wrote its pid file.
+start_mock_splash() {
+  _port="$1"
+  splash serve --model "mock-model:latest" --port "$_port" \
+    --activations auto >/dev/null 2>&1 &
+  _sp=$!
+  _i=0
+  while [ ! -f "$MOCK_DIR/splash-$_port.pid" ] && [ "$_i" -lt 40 ]; do
+    sleep 0.05
+    _i=$((_i + 1))
+  done
+  printf '%s' "$_sp"
+}
+
+# wait_for_term — polls kills.log until the TERM line for <port> shows up
+# (the stub's trap writes it asynchronously after SIGTERM).
+wait_for_term() {
+  _i=0
+  while ! grep -q "^TERM $1 " "$MOCK_DIR/kills.log" 2>/dev/null \
+    && [ "$_i" -lt 40 ]; do
+    sleep 0.05
+    _i=$((_i + 1))
+  done
+}
+
+# reset_state — kills leftover mock-splash processes (waiting for reaping so
+# their TERM trap finished writing kills.log), then resets mutable state.
+reset_state() {
+  _pf=""
+  for _pf in "$MOCK_DIR"/splash-*.pid; do
+    [ -f "$_pf" ] || continue
+    _p="$(cat "$_pf" 2>/dev/null)" || _p=""
+    if [ -n "$_p" ]; then
+      kill -TERM "$_p" 2>/dev/null || true
+      # The stub is NOT a child of this shell (start_mock_splash runs inside
+      # a command substitution), so `wait` cannot reap it — poll until the
+      # process is gone so its TERM trap finished writing kills.log before
+      # we truncate it below (otherwise stale TERM lines leak into the next
+      # test).
+      _j=0
+      while kill -0 "$_p" 2>/dev/null && [ "$_j" -lt 100 ]; do
+        sleep 0.05
+        _j=$((_j + 1))
+      done
+    fi
+  done
+  rm -f "$MOCK_DIR"/splash-*.pid "$MOCK_DIR"/shared/splash-*.owner "$MOCK_DIR"/READY
+  : > "$MOCK_DIR/kills.log"
+  : > "$MOCK_DIR/volumes-rm.log"
+  : > "$MOCK_DIR/run-count.log"
+  mock_clear_sessions
+  mock_set_health ok
+  mock_set_ready no
+}
+
+# --- install/uninstall sandbox --------------------------------------------------
+
+# mk_sandbox_home — створює фейковий $HOME (з .zshrc) для тестів
+# install.sh/uninstall.sh і реєструє EXIT-trap, ланцюжком до mock_teardown.
+# Використовувати ЛИШЕ в тестах 17–18 (жоден інший тест не залежить від HOME).
+SBX_HOME=""
+_sbx_trap_done=0
+mk_sandbox_home() {
+  if [ -n "$SBX_HOME" ]; then
+    rm -rf "$SBX_HOME"
+  fi
+  SBX_HOME="$(mktemp -d)"
+  touch "$SBX_HOME/.zshrc"
+  if [ "$_sbx_trap_done" -eq 0 ]; then
+    trap 'mock_teardown; if [ -n "$SBX_HOME" ]; then rm -rf "$SBX_HOME"; fi' EXIT
+    _sbx_trap_done=1
+  fi
+}
+
+# --- Tests --------------------------------------------------------------------
+
+# 1. catalog_get field access and missing-slug behaviour.
+test_catalog_get() {
+  local out rc
+
+  out="$(catalog_get qwen4 2)"; rc=$?
+  assert_rc "$rc" 0 "catalog_get qwen4 2: rc 0"
+  assert_eq "$out" "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M" \
+    "catalog_get qwen4 2 == unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+
+  out="$(catalog_get qwen4 3)"; rc=$?
+  assert_rc "$rc" 0 "catalog_get qwen4 3: rc 0"
+  assert_eq "$out" "8000" "catalog_get qwen4 3 == 8000"
+
+  out="$(catalog_get nosuch 2 2>/dev/null)"; rc=$?
+  assert_rc "$rc" 1 "catalog_get nosuch 2: rc 1"
+}
+
+# 2. catalog_validate on the real catalog and on a broken one.
+test_catalog_validate() {
+  local rc
+
+  catalog_validate >/dev/null 2>&1; rc=$?
+  assert_rc "$rc" 0 "catalog_validate справжного каталогу: rc 0"
+
+  # Broken catalog: duplicate port 8000 injected in a subshell so the
+  # parent's MODELS_CATALOG stays untouched.
+  (
+    MODELS_CATALOG[1]="qwen4dup|unsloth/Dup-GGUF:UD-Q4_K_M|8000|--activations auto|дубль"
+    catalog_validate >/dev/null 2>&1
+  )
+  rc=$?; assert_rc "$rc" 1 "catalog_validate з дубльованим портом: rc 1"
+}
+
+# 3. parse_env_file: hard parsing, deny-list, output perms.
+test_parse_env_file() {
+  local src dst out rc perms
+
+  src="$MOCK_DIR/test.env"
+  dst="$MOCK_DIR/secrets.out"
+  cat > "$src" <<'EOF'
+# Секретний файл (коментар)
+GOOD_KEY=good_value
+
+BAD KEY=oops
+PATH=/tmp/evil
+EOF
+
+  parse_env_file "$src" "$dst" 2>/dev/null; rc=$?
+  assert_rc "$rc" 0 "parse_env_file: rc 0"
+
+  out="$(cat "$dst")"
+  assert_eq "$out" "GOOD_KEY=good_value" \
+    "parse_env_file: у виході лише валідні ключі"
+
+  perms="$(file_perms "$dst")"
+  assert_eq "$perms" "600" "parse_env_file: права доступу 600"
+}
+
+# 4. env_file_flag: flag emitted only for a non-empty secrets file.
+test_env_file_flag() {
+  local f out
+
+  f="$MOCK_DIR/secret.env"
+  printf 'GOOD_KEY=good_value\n' > "$f"
+  out="$(env_file_flag "$f")"
+  assert_eq "$out" "--env-file $f" \
+    "env_file_flag: непорожній файл -> --env-file"
+
+  : > "$MOCK_DIR/empty.env"
+  out="$(env_file_flag "$MOCK_DIR/empty.env")"
+  assert_eq "$out" "" "env_file_flag: порожній файл -> порожньо"
+
+  out="$(env_file_flag "$MOCK_DIR/missing.env")"
+  assert_eq "$out" "" "env_file_flag: відсутній файл -> порожньо"
+}
+
+# 5. Marker round-trip through the mocked docker (write/read/remove).
+test_marker_roundtrip() {
+  local v rc
+
+  mock_write_marker 8000 4242 1000 "mock-model:latest"
+
+  v="$(marker_get_field 8000 pid)"
+  assert_eq "$v" "4242" "marker_get_field 8000 pid == 4242"
+
+  v="$(marker_get_field 8000 model)"
+  assert_eq "$v" "mock-model:latest" \
+    "marker_get_field 8000 model == mock-model:latest"
+
+  marker_remove 8000; rc=$?
+  assert_rc "$rc" 0 "marker_remove 8000: rc 0"
+
+  v="$(marker_get_field 8000 pid)"
+  assert_eq "$v" "" "після marker_remove маркер порожній"
+}
+
+# 6. session_count counts mock docker containers per slug.
+test_session_count() {
+  local n
+
+  n="$(session_count qwen4)"
+  assert_eq "$n" "0" "session_count без сесій: 0"
+
+  mock_add_session qwen4
+  mock_add_session qwen4
+  n="$(session_count qwen4)"
+  assert_eq "$n" "2" "session_count qwen4 після двох сесій: 2"
+
+  n="$(session_count qwen36)"
+  assert_eq "$n" "0" "session_count qwen36 (інші сесії): 0"
+
+  # Daemon-like validation: a non-label filter name must be rejected
+  # (this is the C1-class bug the old mock silently accepted).
+  docker ps -q --filter "agent-session=true" >/dev/null 2>&1
+  assert_rc $? 1 "mock-демон відкидає невалідне ім'я фільтра"
+}
+
+# 7. timer_check no-stop paths: live session, and no marker.
+test_timer_check_no_stop() {
+  local rc
+
+  # (а) live session + marker -> do not shut down.
+  mock_add_session qwen4
+  mock_write_marker 8000 999999 1000 "mock-model:latest"
+  timer_check qwen4 >/dev/null 2>&1; rc=$?
+  assert_rc "$rc" 0 "timer_check з живою сесією: rc 0"
+  assert_eq "$(mock_kills_log)" "" \
+    "timer_check з живою сесією: kills.log залишається порожнім"
+
+  # (б) no sessions and NO marker -> external server, leave it alone.
+  mock_clear_sessions
+  marker_remove 8000
+  timer_check qwen4 >/dev/null 2>&1; rc=$?
+  assert_rc "$rc" 0 "timer_check без маркера: rc 0"
+  assert_eq "$(mock_kills_log)" "" \
+    "timer_check без маркера: kills.log залишається порожнім"
+}
+
+# 8. timer_check stop path: real mock-splash process gets SIGTERM.
+test_timer_check_stop() {
+  local sp_pid ts v
+
+  sp_pid="$(start_mock_splash 8000)"
+  ts="$(pid_start_ts "$sp_pid")"
+  mock_write_marker 8000 "$sp_pid" "$ts" "mock-model:latest"
+  mock_clear_sessions
+
+  timer_check qwen4 >/dev/null 2>&1
+
+  wait_for_term 8000
+  grep -q "^TERM 8000 " "$MOCK_DIR/kills.log"
+  assert_rc $? 0 "timer_check: у kills.log з'явився запис TERM"
+
+  wait "$sp_pid" 2>/dev/null || true
+
+  v="$(marker_get_field 8000 pid)"
+  assert_eq "$v" "" "timer_check: маркер видалено після зупинки"
+}
+
+# 9. stop_splash with no marker: external-server no-op.
+test_stop_splash_no_marker() {
+  local out rc
+
+  out="$(stop_splash qwen4 2>&1)"; rc=$?
+  assert_rc "$rc" 0 "stop_splash без маркера: rc 0"
+  assert_contains "$out" "зовнішній" \
+    "stop_splash без маркера: повідомлення про зовнішній сервер"
+  assert_eq "$(mock_kills_log)" "" \
+    "stop_splash без маркера: kills.log порожній"
+}
+
+# _pid_lstart_epoch <pid> — ps lstart -> epoch, same dual conversion the
+# stop_splash guard uses (BSD date -j -f first, GNU date -d fallback).
+# rc 1 when ps/lstart is unavailable or neither date can parse it.
+_pid_lstart_epoch() {
+  _ls="$(ps -o lstart= -p "$1" 2>/dev/null)" || _ls=""
+  [ -n "$_ls" ] || return 1
+  date -j -f '%a %b %e %T %Y' "$_ls" +%s 2>/dev/null \
+    || date -d "$_ls" +%s 2>/dev/null
+}
+
+# PID-reuse guard: marker start_ts must match the live process's lstart epoch
+# within [start_ts-2, start_ts+10]; on mismatch stop_splash must refuse to
+# kill and KEEP the marker.
+test_stop_splash_pid_guard() {
+  local pid pid2 rc lstart_epoch
+
+  # Case ACCEPT: marker start_ts == process lstart -> guard passes, SIGTERM sent.
+  sleep 30 &
+  pid=$!
+  if ! lstart_epoch="$(_pid_lstart_epoch "$pid")"; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    printf '  ! пропускаю: ps lstart не вдалося розпарсити (ні BSD, ні GNU date)\n' >&2
+    return 0
+  fi
+  mock_write_marker 8000 "$pid" "$lstart_epoch" "mock-model:latest"
+  stop_splash qwen4 >/dev/null 2>&1; rc=$?
+  assert_rc "$rc" 0 "stop_splash pid-guard: збіг lstart == start_ts -> rc 0"
+  # A plain `sleep` has no TERM trap and logs nothing to kills.log, so prove
+  # the SIGTERM by the process' death (stop_splash waits for it to exit).
+  wait "$pid" 2>/dev/null
+  if kill -0 "$pid" 2>/dev/null; then
+    _assert_fail "alive" "dead" "stop_splash pid-guard: SIGTERM надіслано dummy-процесу"
+  else
+    PASSED=$((PASSED + 1))
+  fi
+
+  # Case REJECT: process started 60s AFTER the recorded start_ts (simulates
+  # PID reuse) -> guard must refuse (rc 1) and keep the marker.
+  sleep 30 &
+  pid2=$!
+  mock_write_marker 8000 "$pid2" "$((lstart_epoch + 60))" "mock-model:latest"
+  stop_splash qwen4 >/dev/null 2>&1; rc=$?
+  assert_rc "$rc" 1 "stop_splash pid-guard: перезапуск pid -> rc 1"
+  assert_eq "$(marker_get_field 8000 pid)" "$pid2" \
+    "stop_splash pid-guard: маркер НЕ видалено при незбігу"
+  assert_eq "$(mock_kills_log)" "" \
+    "stop_splash pid-guard: kills.log порожній (SIGTERM не надіслано)"
+
+  # Cleanup both dummies (first may already be dead).
+  kill "$pid2" 2>/dev/null || true
+  wait "$pid2" 2>/dev/null || true
+}
+
+# wait_ready must bail out immediately (rc 1) when the given pid dies,
+# instead of burning the full timeout.
+test_wait_ready_bails_on_dead_pid() {
+  local dp start end rc elapsed
+
+  sleep 0.3 &
+  dp=$!
+  sleep 0.6  # make sure it is dead before polling starts
+  wait "$dp" 2>/dev/null
+
+  # The pid check is FIRST in wait_ready's loop, so a dead pid returns 1
+  # regardless of the mocked curl/serving status.
+  start=$(date +%s)
+  wait_ready 59999 "$dp" 60; rc=$?
+  end=$(date +%s)
+  assert_rc "$rc" 1 "wait_ready: мертвий pid -> rc 1"
+  elapsed=$((end - start))
+  if [ "$elapsed" -le 5 ]; then
+    PASSED=$((PASSED + 1))
+  else
+    _assert_fail "$elapsed" "<= 5" "wait_ready: вийшов одразу, не чекаючи 60s"
+  fi
+}
+
+# 10. splash_gc: stops an orphaned server; leaves marker-less state alone.
+test_splash_gc() {
+  local sp_pid ts rc v
+
+  # (а) no markers anywhere -> nothing touched.
+  splash_gc >/dev/null 2>&1; rc=$?
+  assert_rc "$rc" 0 "splash_gc без маркерів: rc 0"
+  assert_eq "$(mock_kills_log)" "" \
+    "splash_gc без маркерів: kills.log порожній"
+
+  # (б) marker + live mock-splash pid + zero sessions -> stopped.
+  sp_pid="$(start_mock_splash 8000)"
+  ts="$(pid_start_ts "$sp_pid")"
+  mock_write_marker 8000 "$sp_pid" "$ts" "mock-model:latest"
+  mock_clear_sessions
+
+  splash_gc >/dev/null 2>&1; rc=$?
+  assert_rc "$rc" 0 "splash_gc: rc 0"
+
+  wait_for_term 8000
+  grep -q "^TERM 8000 " "$MOCK_DIR/kills.log"
+  assert_rc $? 0 "splash_gc: процес зупинено (TERM у kills.log)"
+
+  wait "$sp_pid" 2>/dev/null || true
+
+  v="$(marker_get_field 8000 pid)"
+  assert_eq "$v" "" "splash_gc: маркер видалено"
+}
+
+# 11. session_count returns the -1 sentinel when the docker query fails.
+test_session_count_fail() {
+  local n rc
+
+  export MOCK_DOCKER_PS_FAIL=1
+  n="$(session_count qwen4)"; rc=$?
+  unset MOCK_DOCKER_PS_FAIL
+  assert_rc "$rc" 0 "session_count при збої ps: rc 0 (sentinel, не помилка)"
+  assert_eq "$n" "-1" "session_count при збої ps: друкує -1"
+}
+
+# 12. timer_check aborts (non-zero rc, no kill) when session state is unknown.
+test_timer_check_unknown_state_abort() {
+  local sp_pid ts rc
+
+  export MOCK_DOCKER_PS_FAIL=1
+  sp_pid="$(start_mock_splash 8000)"
+  ts="$(pid_start_ts "$sp_pid")"
+  mock_write_marker 8000 "$sp_pid" "$ts" "mock-model:latest"
+  timer_check qwen4 >/dev/null 2>&1; rc=$?
+  unset MOCK_DOCKER_PS_FAIL
+  assert_rc "$rc" 1 "timer_check при невідомому стані: ненульовий rc"
+  assert_eq "$(mock_kills_log)" "" \
+    "timer_check при невідомому стані: kill не виконувався"
+}
+
+# 13. splash_gc aborts (marker kept, no kill) when session state is unknown.
+test_gc_unknown_state_abort() {
+  local sp_pid ts rc v
+
+  export MOCK_DOCKER_PS_FAIL=1
+  sp_pid="$(start_mock_splash 8000)"
+  ts="$(pid_start_ts "$sp_pid")"
+  mock_write_marker 8000 "$sp_pid" "$ts" "mock-model:latest"
+  splash_gc >/dev/null 2>&1; rc=$?
+  unset MOCK_DOCKER_PS_FAIL
+  assert_rc "$rc" 0 "splash_gc при невідомому стані: rc 0 (скасовано, не помилка)"
+  assert_eq "$(mock_kills_log)" "" \
+    "splash_gc при невідомому стані: kill не виконувався"
+  v="$(marker_get_field 8000 pid)"
+  assert_eq "$v" "$sp_pid" "splash_gc при невідомому стані: маркер НЕ видалено"
+}
+
+# 14. Static check: helper containers chown the volume to uid 1000 (node).
+test_helper_chown() {
+  local c
+
+  grep -q "chown -R 1000:1000" "$ROOT/agents/pi/seed-state.sh"
+  assert_rc $? 0 "seed-state.sh: присутній chown -R 1000:1000"
+  c="$(grep -c "chown -R 1000:1000" "$ROOT/agents/pi/pid.sh")"
+  [ "$c" -ge 2 ]
+  assert_rc $? 0 "pid.sh: обидві writer-команди мають chown -R 1000:1000 (знайдено $c >= 2)"
+}
+
+# 17. Round-trip install.sh -> uninstall.sh у пісочному HOME: лончери,
+#     .env (мод 600), запис PATH у .zshrc, повне видалення + бекап.
+#     Docker-демон «ламаний» (MOCK_DOCKER_NO_DAEMON=1) — файловий режим.
+test_install_uninstall_roundtrip() {
+  local rc perms
+
+  mk_sandbox_home
+  # Власний skill користувача — мусить пережити і install, і uninstall.
+  mkdir -p "$SBX_HOME/.claude/skills/my-own-skill"
+  printf -- '---\nname: my-own-skill\n---\n' > "$SBX_HOME/.claude/skills/my-own-skill/SKILL.md"
+  INSTALL_DOCKER_TIMEOUT_SEC=2 MOCK_DOCKER_NO_DAEMON=1 HOME="$SBX_HOME" \
+    bash "$ROOT/install.sh" --agent both --skip-image-build \
+    >"$MOCK_DIR/install.log" 2>&1
+  rc=$?
+  assert_rc "$rc" 0 "install.sh (демон недоступний): rc 0"
+
+  if [ -x "$SBX_HOME/.local/bin/pic" ] && [ -x "$SBX_HOME/.local/bin/pid" ]; then
+    PASSED=$((PASSED + 1))
+  else
+    _assert_fail "відсутні" "-x" "лончери pic/pid встановлено та виконувані"
+  fi
+  if [ -d "$SBX_HOME/.local/share/claude-agent-stack/lib" ]; then
+    PASSED=$((PASSED + 1))
+  else
+    _assert_fail "відсутній" "каталог" "stack lib/ скопійовано"
+  fi
+  # .env створюється у stack-каталозі (не у корені HOME) — мод 600.
+  perms="$(file_perms "$SBX_HOME/.local/share/claude-agent-stack/.env" 2>/dev/null)" || perms=""
+  assert_eq "$perms" "600" ".env створено з правами 600"
+  grep -q "agent-stack PATH" "$SBX_HOME/.zshrc"
+  assert_rc $? 0 "маркер PATH додано до .zshrc"
+  # statusLine (⚡ tok/s) — merge у ~/.claude/settings.json потрібен node;
+  # без нього install.sh лише попереджає, тож асерція обмежена наявністю node.
+  if command -v node >/dev/null 2>&1; then
+    grep -q "speed-statusline" "$SBX_HOME/.claude/settings.json" 2>/dev/null
+    assert_rc $? 0 "statusLine додано до ~/.claude/settings.json"
+  fi
+  # Host-skills: дефолтні skills стеку скопійовані, маніфест є, чужий — цілий.
+  if [ -f "$SBX_HOME/.claude/skills/testing/SKILL.md" ]; then
+    PASSED=$((PASSED + 1))
+  else
+    _assert_fail "відсутній" "SKILL.md" "host-skill testing скопійовано у ~/.claude/skills"
+  fi
+  if [ -f "$SBX_HOME/.claude/skills/.agent-stack-skills" ]; then
+    PASSED=$((PASSED + 1))
+  else
+    _assert_fail "відсутній" "маніфест" "маніфест .agent-stack-skills створено"
+  fi
+  [ -f "$SBX_HOME/.claude/skills/my-own-skill/SKILL.md" ]
+  assert_rc $? 0 "власний skill користувача не чіпкий install'ом"
+
+  HOME="$SBX_HOME" bash "$ROOT/uninstall.sh" --agent both --yes \
+    >"$MOCK_DIR/uninstall.log" 2>&1
+  rc=$?
+  assert_rc "$rc" 0 "uninstall.sh --agent both --yes: rc 0"
+
+  if [ ! -e "$SBX_HOME/.local/bin/pic" ] && [ ! -e "$SBX_HOME/.local/bin/pid" ]; then
+    PASSED=$((PASSED + 1))
+  else
+    _assert_fail "лишились" "видалені" "лончери видалено"
+  fi
+  if [ ! -d "$SBX_HOME/.local/share/claude-agent-stack" ]; then
+    PASSED=$((PASSED + 1))
+  else
+    _assert_fail "лишився" "видалений" "stack-каталог видалено"
+  fi
+  ! grep -q "agent-stack PATH" "$SBX_HOME/.zshrc"
+  assert_rc $? 0 "маркер PATH вилучено з .zshrc"
+  if [ -f "$SBX_HOME/.zshrc.bak-agent-stack" ]; then
+    PASSED=$((PASSED + 1))
+  else
+    _assert_fail "відсутній" "бекап" "бекап .zshrc створено"
+  fi
+  # statusLine: uninstall вилучає ЛИШЕ свій запис (surgical key removal).
+  if command -v node >/dev/null 2>&1 && [ -f "$SBX_HOME/.claude/settings.json" ]; then
+    ! grep -q "speed-statusline" "$SBX_HOME/.claude/settings.json"
+    assert_rc $? 0 "запис statusLine вилучено після uninstall"
+  fi
+  # Host-skills: uninstall видаляє ЛИШЕ skills з маніфесту стеку.
+  [ ! -d "$SBX_HOME/.claude/skills/testing" ]
+  assert_rc $? 0 "host-skill testing вилучено після uninstall"
+  [ ! -f "$SBX_HOME/.claude/skills/.agent-stack-skills" ]
+  assert_rc $? 0 "маніфест skills вилучено після uninstall"
+  [ -f "$SBX_HOME/.claude/skills/my-own-skill/SKILL.md" ]
+  assert_rc $? 0 "власний skill користувача лишився після uninstall"
+}
+
+# 18. Регресія скопу --purge-volumes: --agent claude видаляє ЛИШЕ
+#     claude-agent-state; --agent both — усі три томи (за логом mock-docker).
+test_purge_scoping() {
+  local rc log="$MOCK_DIR/volumes-rm.log"
+
+  mk_sandbox_home
+  INSTALL_DOCKER_TIMEOUT_SEC=2 MOCK_DOCKER_NO_DAEMON=1 HOME="$SBX_HOME" \
+    bash "$ROOT/install.sh" --agent both --skip-image-build \
+    >"$MOCK_DIR/install.log" 2>&1
+  assert_rc $? 0 "purge-scoping: попередній install: rc 0"
+  : > "$log"
+
+  HOME="$SBX_HOME" bash "$ROOT/uninstall.sh" --agent claude --purge-volumes --yes \
+    >"$MOCK_DIR/uninstall.log" 2>&1
+  rc=$?
+  assert_rc "$rc" 0 "uninstall --agent claude --purge-volumes: rc 0"
+  grep -qxF "claude-agent-state" "$log"
+  assert_rc $? 0 "claude-скоуп: claude-agent-state витягнуто"
+  ! grep -qxF "pi-agent-state" "$log"
+  assert_rc $? 0 "claude-скоуп: pi-agent-state НЕ зачеплено"
+  ! grep -qxF "agent-shared" "$log"
+  assert_rc $? 0 "claude-скоуп: agent-shared НЕ зачеплено"
+
+  : > "$log"
+  HOME="$SBX_HOME" bash "$ROOT/uninstall.sh" --agent both --purge-volumes --yes \
+    >"$MOCK_DIR/uninstall.log" 2>&1
+  rc=$?
+  assert_rc "$rc" 0 "uninstall --agent both --purge-volumes: rc 0"
+  grep -qxF "claude-agent-state" "$log"
+  assert_rc $? 0 "both-скоуп: claude-agent-state у лозі"
+  grep -qxF "pi-agent-state" "$log"
+  assert_rc $? 0 "both-скоуп: pi-agent-state у лозі"
+  grep -qxF "agent-shared" "$log"
+  assert_rc $? 0 "both-скоуп: agent-shared у лозі"
+}
+
+# 19. Регресія batch-read: ОДИН docker-run на marker_read_all, усі поля.
+test_marker_read_all() {
+  local out n
+
+  mock_write_marker 8000 4242 1000 "qwen4"
+  : > "$MOCK_DIR/run-count.log"
+  out="$(marker_read_all 8000)"
+
+  assert_contains "$out" "pid=4242" "marker_read_all: pid=4242"
+  assert_contains "$out" "start_ts=1000" "marker_read_all: start_ts=1000"
+  assert_contains "$out" "model=qwen4" "marker_read_all: model=qwen4"
+
+  n="$(grep -c '^run$' "$MOCK_DIR/run-count.log" 2>/dev/null)" || n="?"
+  assert_eq "$n" "1" "marker_read_all: рівно один запуск docker run"
+}
+
+# 20. seed-state.sh --dry-run: rc 0, план містить chown і models.json,
+#     هیچого не виконує (docker-викликів не додається).
+test_seed_dry_run() {
+  local out rc before
+
+  before="$(cat "$MOCK_DIR/run-count.log" 2>/dev/null)" || before=""
+  out="$(bash "$ROOT/agents/pi/seed-state.sh" --dry-run 2>&1)"
+  rc=$?
+  assert_rc "$rc" 0 "seed-state.sh --dry-run: rc 0"
+  assert_contains "$out" "chown" "dry-run: у плані є chown"
+  assert_contains "$out" "models.json" "dry-run: у плані є models.json"
+  after="$(cat "$MOCK_DIR/run-count.log" 2>/dev/null)" || after=""
+  assert_eq "$after" "$before" "dry-run: жодного docker-виклику"
+}
+
+# 21. Сідинг дефолтних skills Claude Code: dry-run будує план (skills + chown)
+#     і не робить жодного docker-виклику.
+test_seed_claude_dry_run() {
+  local out rc before after
+
+  before="$(cat "$MOCK_DIR/run-count.log" 2>/dev/null)" || before=""
+  out="$(bash "$ROOT/agents/claude/seed-claude-state.sh" --dry-run 2>&1)"
+  rc=$?
+  assert_rc "$rc" 0 "seed-claude-state.sh --dry-run: rc 0"
+  assert_contains "$out" "skills" "claude dry-run: у плані є skills"
+  assert_contains "$out" "chown" "claude dry-run: у плані є chown"
+  assert_contains "$out" "claude-agent-state" "claude dry-run: правильний том"
+  # Глобальні правила: AGENTS.md пакета сіється як CLAUDE.md (copy-if-absent).
+  assert_contains "$out" "AGENTS.md" "claude dry-run: у плані є AGENTS.md"
+  assert_contains "$out" "CLAUDE.md" "claude dry-run: ціль — CLAUDE.md"
+  # Safety-hooks + settings: copy-if-absent у том (для --settings у pic).
+  assert_contains "$out" "hooks" "claude dry-run: у плані є hooks"
+  assert_contains "$out" "agent-stack-settings.json" "claude dry-run: є agent-stack-settings.json"
+  after="$(cat "$MOCK_DIR/run-count.log" 2>/dev/null)" || after=""
+  assert_eq "$after" "$before" "claude dry-run: жодного docker-виклику"
+}
+
+# --- Main ---------------------------------------------------------------------
+
+main() {
+  mock_setup
+  trap 'mock_teardown' EXIT
+  SPLASH_LOG="$MOCK_DIR/splash-serve.log"
+
+  local t
+  for t in \
+    test_catalog_get \
+    test_catalog_validate \
+    test_parse_env_file \
+    test_env_file_flag \
+    test_marker_roundtrip \
+    test_session_count \
+    test_timer_check_no_stop \
+    test_timer_check_stop \
+    test_stop_splash_no_marker \
+    test_stop_splash_pid_guard \
+    test_wait_ready_bails_on_dead_pid \
+    test_splash_gc \
+    test_session_count_fail \
+    test_timer_check_unknown_state_abort \
+    test_gc_unknown_state_abort \
+    test_helper_chown \
+    test_install_uninstall_roundtrip \
+    test_purge_scoping \
+    test_marker_read_all \
+    test_seed_dry_run \
+    test_seed_claude_dry_run
+  do
+    printf '▶ %s\n' "$t"
+    reset_state
+    "$t"
+  done
+
+  printf '\n'
+  printf 'Пройдено %d/%d\n' "$PASSED" "$((PASSED + FAILED))"
+  if [ "$FAILED" -ne 0 ]; then
+    printf 'Провалено тести: %s\n' "$FAILED_NAMES"
+    exit 1
+  fi
+  exit 0
+}
+
+main "$@"
