@@ -1,6 +1,9 @@
 # Secrets / local config
 .env
 
+# Generated model catalog (install.sh; catalog/generate-models.sh)
+catalog/models.conf
+
 # Backups created by install/uninstall scripts
 *.bak
 

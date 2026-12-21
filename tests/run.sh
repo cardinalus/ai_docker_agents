@@ -9,6 +9,16 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
+# catalog/models.conf — генерований артефакт (.gitignore; створює install.sh
+# через catalog/generate-models.sh). На свіжому клоні harness бутстрапить його
+# з fixture, щоб sourcing ланцюжка lib/ працював офлайн і детерміновано.
+if [ ! -f "$ROOT/catalog/models.conf" ]; then
+  bash "$ROOT/catalog/generate-models.sh" \
+    --tsv "$ROOT/tests/fixtures/splash-models-sample.tsv" \
+    --out "$ROOT/catalog/models.conf" >/dev/null 2>&1 \
+    || { printf '❌ tests: bootstrap — не вдалося згенерувати catalog/models.conf\n' >&2; exit 1; }
+fi
+
 # Mock framework (no side effects until mock_setup is called).
 . "$ROOT/tests/mock_docker.sh"
 # Libraries under test. lifecycle.sh pulls in splash.sh -> common.sh and
@@ -496,7 +506,7 @@ test_install_uninstall_roundtrip() {
   printf -- '---\nname: my-own-skill\n---\n' > "$SBX_HOME/.claude/skills/my-own-skill/SKILL.md"
   INSTALL_DOCKER_TIMEOUT_SEC=2 MOCK_DOCKER_NO_DAEMON=1 HOME="$SBX_HOME" \
     bash "$ROOT/install.sh" --agent both --skip-image-build \
-    >"$MOCK_DIR/install.log" 2>&1
+    >"$MOCK_DIR/install.log" 2>&1 </dev/null
   rc=$?
   assert_rc "$rc" 0 "install.sh (демон недоступний): rc 0"
 
@@ -579,7 +589,7 @@ test_purge_scoping() {
   mk_sandbox_home
   INSTALL_DOCKER_TIMEOUT_SEC=2 MOCK_DOCKER_NO_DAEMON=1 HOME="$SBX_HOME" \
     bash "$ROOT/install.sh" --agent both --skip-image-build \
-    >"$MOCK_DIR/install.log" 2>&1
+    >"$MOCK_DIR/install.log" 2>&1 </dev/null
   assert_rc $? 0 "purge-scoping: попередній install: rc 0"
   : > "$log"
 
@@ -660,12 +670,237 @@ test_seed_claude_dry_run() {
   assert_eq "$after" "$before" "claude dry-run: жодного docker-виклику"
 }
 
+# 22. generate-models.sh: чиста генерація з TSV — похідні slug, порти від 8000,
+#     note=назва, дедуплікація по model_id, невалідні id, унікалізація slug.
+test_generate_models_pure() {
+  local tsv out rc body n
+  tsv="$MOCK_DIR/gen.tsv"
+  out="$MOCK_DIR/gen.conf"
+
+  printf 'Qwen4\tunsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M\tmlx/one\n' > "$tsv"
+  printf 'Qwen3.6 35B-A3B\tunsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M\tmlx/two\n' >> "$tsv"
+  # Конфлікт похідного slug із першою моделлю -> суфікс -2.
+  printf 'Qwen4!\ttest/Dup-Slug-GGUF:Q4\tmlx/three\n' >> "$tsv"
+  # Дубль model_id -> має бути пропущений.
+  printf 'Qwen4 Alt\tunsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M\tmlx/four\n' >> "$tsv"
+  # Невалідний model_id (символ injection) -> має бути пропущений.
+  printf 'Evil model\tno/such|id\tmlx/five\n' >> "$tsv"
+
+  bash "$ROOT/catalog/generate-models.sh" --tsv "$tsv" --out "$out" \
+    >"$MOCK_DIR/gen.log" 2>&1
+  rc=$?
+  assert_rc "$rc" 0 "generate-models (чиста): rc 0"
+
+  body="$(cat "$out")"
+  assert_contains "$body" '"qwen4|unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M|8000||Qwen4"' \
+    "generate-models: slug qwen4, порт 8000, note=назва, flags порожні"
+  assert_contains "$body" '"qwen36-35b-a3b|unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M|8001||Qwen3.6 35B-A3B"' \
+    "generate-models: 'Qwen3.6 35B-A3B' -> qwen36-35b-a3b, порт 8001"
+  assert_contains "$body" '"qwen4-2|test/Dup-Slug-GGUF:Q4|8002||Qwen4!"' \
+    "generate-models: конфлікт slug -> qwen4-2 (унікалізація)"
+  n="$(grep -c '^  "' "$out")"
+  assert_eq "$n" "3" "generate-models: рівно 3 записи (дубль і невалідний пропущено)"
+  if printf '%s' "$body" | grep -q 'no/such'; then
+    _assert_fail "знайдено" "відсутній" "generate-models: невалідний model_id пропущено"
+  else
+    PASSED=$((PASSED + 1))
+  fi
+}
+
+# 23. generate-models.sh: merge з prev — запис існуючої моделі зберігається
+#     ЯК Є (curation: flags/note), нова отримує порт max(prev)+1, модель
+#     поза upstream прибирається і згадується у summary.
+test_generate_models_merge() {
+  local tsv prev out rc body
+  tsv="$MOCK_DIR/gen-merge.tsv"
+  prev="$MOCK_DIR/gen-merge.prev.conf"
+  out="$MOCK_DIR/gen-merge.conf"
+
+  printf 'Qwen4\tunsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M\tmlx/a\n' > "$tsv"
+  printf 'Tiny Model\ttest/Tiny-GGUF:Q4\tmlx/b\n' >> "$tsv"
+
+  # Мінімальна валідна prev-копія: qwen4 з curation + ornith, якого нема в upstream.
+  cat > "$prev" <<'PREVEOF'
+MODELS_CATALOG=(
+  "qwen4|unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M|8000|--activations bf16|Дефолтна модель Splash"
+  "ornith|unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL|8006||122B: ~80 ГБ ОЗП"
+)
+PREVEOF
+
+  bash "$ROOT/catalog/generate-models.sh" --tsv "$tsv" --prev "$prev" --out "$out" \
+    >"$MOCK_DIR/gen.log" 2>&1
+  rc=$?
+  assert_rc "$rc" 0 "generate-models (merge): rc 0"
+
+  body="$(cat "$out")"
+  assert_contains "$body" '"qwen4|unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M|8000|--activations bf16|Дефолтна модель Splash"' \
+    "merge: запис prev збережено як є (slug, порт, flags, note)"
+  # Порт ornith (8006) НЕ резервується: модель прибрано (немає в upstream),
+  # тому звільнений порт можна перевикористати -> нова модель отримує 8001.
+  assert_contains "$body" '"tiny-model|test/Tiny-GGUF:Q4|8001||Tiny Model"' \
+    "merge: нова модель отримала порт max(зарезервованих)+1 = 8001"
+  if printf '%s' "$body" | grep -q 'ornith'; then
+    _assert_fail "ornith присутній" "відсутній" "merge: модель поза upstream прибрано"
+  else
+    PASSED=$((PASSED + 1))
+  fi
+  assert_contains "$(cat "$MOCK_DIR/gen.log")" "прибрано 1" \
+    "merge: summary згадує прибрану модель"
+}
+
+# 24. generate-models.sh: атомарність — невалідний вхід не чіпає цільовий
+#     файл (rc 1); пошкоджений prev -> попередження + чиста генерація (rc 0).
+test_generate_models_atomicity() {
+  local out rc tsv badprev out2
+  out="$MOCK_DIR/gen-atomic.conf"
+  printf '# sentinel\n' > "$out"
+
+  # TSV, що не дає жодного запису (лише невалідний id).
+  tsv="$MOCK_DIR/gen-bad.tsv"
+  printf 'Evil model\tno|pipe\tmlx\n' > "$tsv"
+  bash "$ROOT/catalog/generate-models.sh" --tsv "$tsv" --out "$out" \
+    >/dev/null 2>&1
+  rc=$?
+  assert_rc "$rc" 1 "атомарність: нуль записів -> rc 1"
+  assert_eq "$(cat "$out")" "# sentinel" \
+    "атомарність: цільовий файл не чіпний"
+
+  # Пошкоджений prev (синтаксична помилка) -> warn + чиста генерація.
+  badprev="$MOCK_DIR/gen-badprev.conf"
+  printf 'MODELS_CATALOG=(\n  "broken record without closing\n' > "$badprev"
+  out2="$MOCK_DIR/gen-atomic2.conf"
+  printf 'Qwen4\tunsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M\tmlx/a\n' > "$tsv"
+  bash "$ROOT/catalog/generate-models.sh" --tsv "$tsv" --prev "$badprev" --out "$out2" \
+    >"$MOCK_DIR/gen.log" 2>&1
+  rc=$?
+  assert_rc "$rc" 0 "атомарність: пошкоджений prev -> rc 0 (генерація без merge)"
+  assert_contains "$(cat "$out2")" '"qwen4|unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M|8000||Qwen4"' \
+    "атомарність: чиста генерація попри пошкоджений prev"
+  assert_contains "$(cat "$MOCK_DIR/gen.log")" "генерую без merge" \
+    "атомарність: попередження про нечитаний prev"
+}
+
+# 25. generate-models.sh: pi-models.conf — append-only синхронізація tuning
+#     для нових slug; існуючі (curated) записи не чіпаються; ідемпотентність.
+test_generate_models_pi_sync() {
+  local tsv pi out rc n_before n_after expected
+  tsv="$MOCK_DIR/gen-pi.tsv"
+  pi="$MOCK_DIR/gen-pi-models.conf"
+  out="$MOCK_DIR/gen-pi.conf"
+
+  printf 'Qwen4\tunsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M\tmlx/a\n' > "$tsv"
+  printf 'Tiny Model\ttest/Tiny-GGUF:Q4\tmlx/b\n' >> "$tsv"
+
+  # Копія справжнього curated pi-models.conf (має qwen4 та ornith 64K).
+  cp "$ROOT/agents/pi/pi-models.conf" "$pi"
+  n_before="$(grep -c '^  "' "$pi")"
+
+  bash "$ROOT/catalog/generate-models.sh" --tsv "$tsv" --out "$out" --pi-conf "$pi" \
+    >"$MOCK_DIR/gen.log" 2>&1
+  rc=$?
+  assert_rc "$rc" 0 "pi-sync: rc 0"
+
+  assert_contains "$(cat "$pi")" '"tiny-model|128000|16384|25600|19200|Tiny Model"' \
+    "pi-sync: tuning для нового slug додано (дефолти 128K)"
+  assert_contains "$(cat "$pi")" '"ornith|64000|16384|12800|9600|Ornith 1.5 122B (Splash M5 Pro)"' \
+    "pi-sync: curated tuning (ornith 64K) не змінено"
+  bash -n "$pi"
+  assert_rc $? 0 "pi-sync: pi-models.conf досі валідний bash"
+
+  # Ідемпотентність: повторний запуск нічого не додає.
+  bash "$ROOT/catalog/generate-models.sh" --tsv "$tsv" --out "$out" --pi-conf "$pi" \
+    >/dev/null 2>&1
+  n_after="$(grep -c '^  "' "$pi")"
+  expected=$((n_before + 1))
+  assert_eq "$n_after" "$expected" "pi-sync: повторний запуск нічого не додає"
+}
+
+# 26. model_picker: вибір за номером і slug зі stdin; невалідний ввод /
+#     порожній рядок / EOF — rc 1 (сленот для `pic/pid --model` без значення).
+test_model_picker() {
+  local second out rc
+  second="$(catalog_slugs | sed -n 2p)"
+
+  out="$(printf '2\n' | model_picker 2>/dev/null)"; rc=$?
+  assert_rc "$rc" 0 "model_picker: вибір за номером -> rc 0"
+  assert_eq "$out" "$second" "model_picker: вибір за номером == 2-й slug каталогу"
+
+  out="$(printf 'qwen4\n' | model_picker 2>/dev/null)"; rc=$?
+  assert_rc "$rc" 0 "model_picker: вибір за slug -> rc 0"
+  assert_eq "$out" "qwen4" "model_picker: вибір за slug == qwen4"
+
+  out="$(printf '99\n' | model_picker 2>/dev/null)"; rc=$?
+  assert_rc "$rc" 1 "model_picker: невірний номер -> rc 1"
+
+  out="$(printf 'nosuch\n' | model_picker 2>/dev/null)"; rc=$?
+  assert_rc "$rc" 1 "model_picker: невідомий slug -> rc 1"
+
+  out="$(printf '\n' | model_picker 2>/dev/null)"; rc=$?
+  assert_rc "$rc" 1 "model_picker: порожній ввод -> rc 1"
+
+  out="$(model_picker </dev/null 2>/dev/null)"; rc=$?
+  assert_rc "$rc" 1 "model_picker: EOF -> rc 1"
+}
+
+# 27. install.sh дефолтна модель: --default-model пише agent-stack.conf;
+#     повторний неінтерактивний install зберігає наявну; валідація slug;
+#     без TTY і без прапорця — фолбек на першу з каталогу.
+test_install_default_model() {
+  local conf rc
+  mk_sandbox_home
+  conf="$SBX_HOME/.local/share/claude-agent-stack/agent-stack.conf"
+
+  INSTALL_DOCKER_TIMEOUT_SEC=2 MOCK_DOCKER_NO_DAEMON=1 HOME="$SBX_HOME" \
+    bash "$ROOT/install.sh" --agent both --skip-image-build \
+    --default-model qwen4 >"$MOCK_DIR/install.log" 2>&1 </dev/null
+  rc=$?
+  assert_rc "$rc" 0 "install --default-model qwen4: rc 0"
+  grep -qxF 'DEFAULT_MODEL=qwen4' "$conf" 2>/dev/null
+  assert_rc $? 0 "agent-stack.conf містить DEFAULT_MODEL=qwen4"
+
+  # Невалідний slug у прапорці — install падає.
+  INSTALL_DOCKER_TIMEOUT_SEC=2 MOCK_DOCKER_NO_DAEMON=1 HOME="$SBX_HOME" \
+    bash "$ROOT/install.sh" --agent both --skip-image-build \
+    --default-model nosuch >"$MOCK_DIR/install2.log" 2>&1 </dev/null
+  rc=$?
+  assert_rc "$rc" 1 "install --default-model nosuch: rc 1"
+
+  # Повторний неінтерактивний install без прапорця — зберігає чинну модель.
+  INSTALL_DOCKER_TIMEOUT_SEC=2 MOCK_DOCKER_NO_DAEMON=1 HOME="$SBX_HOME" \
+    bash "$ROOT/install.sh" --agent both --skip-image-build \
+    >"$MOCK_DIR/install3.log" 2>&1 </dev/null
+  rc=$?
+  assert_rc "$rc" 0 "reinstall (без TTY, без прапорця): rc 0"
+  grep -qxF 'DEFAULT_MODEL=qwen4' "$conf" 2>/dev/null
+  assert_rc $? 0 "reinstall зберіг DEFAULT_MODEL=qwen4"
+
+  # Свіжий sandbox без прапорця і без TTY — фолбек на першу з каталогу.
+  # (conf ОБОВ'ЯЗКОВО перерахувати: mk_sandbox_home міняє SBX_HOME.)
+  mk_sandbox_home
+  conf="$SBX_HOME/.local/share/claude-agent-stack/agent-stack.conf"
+  INSTALL_DOCKER_TIMEOUT_SEC=2 MOCK_DOCKER_NO_DAEMON=1 HOME="$SBX_HOME" \
+    bash "$ROOT/install.sh" --agent both --skip-image-build \
+    >"$MOCK_DIR/install4.log" 2>&1 </dev/null
+  rc=$?
+  assert_rc "$rc" 0 "install свіжого sandbox (без TTY): rc 0"
+  assert_contains "$(cat "$conf" 2>/dev/null)" "DEFAULT_MODEL=$(catalog_slugs | head -n1)" \
+    "свіжий install без TTY: фолбек DEFAULT_MODEL == перший slug каталогу"
+}
+
 # --- Main ---------------------------------------------------------------------
 
 main() {
   mock_setup
   trap 'mock_teardown' EXIT
   SPLASH_LOG="$MOCK_DIR/splash-serve.log"
+  # Ізолюємо TMPDIR: кеш list-models.sh (який використовує генерація каталогу
+  # в install.sh) не має чіпати реальний кеш користувача у /tmp.
+  mkdir -p "$MOCK_DIR/tmp"
+  TMPDIR="$MOCK_DIR/tmp"
+  export TMPDIR
+  # Мокований curl: README splash-репозиторію для generate-models.sh —
+  # крок генерації каталогу в install.sh має відпрацювати офлайн.
+  cp "$ROOT/tests/fixtures/splash-readme-sample.md" "$MOCK_DIR/curl_readme.md"
 
   local t
   for t in \
@@ -689,7 +924,13 @@ main() {
     test_purge_scoping \
     test_marker_read_all \
     test_seed_dry_run \
-    test_seed_claude_dry_run
+    test_seed_claude_dry_run \
+    test_generate_models_pure \
+    test_generate_models_merge \
+    test_generate_models_atomicity \
+    test_generate_models_pi_sync \
+    test_model_picker \
+    test_install_default_model
   do
     printf '▶ %s\n' "$t"
     reset_state

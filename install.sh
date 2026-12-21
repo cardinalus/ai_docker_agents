@@ -19,10 +19,14 @@ PATH_MARKER="# agent-stack PATH (install.sh; remove this line to undo)"
 usage() {
   cat <<'EOF'
 Використання:
-  ./install.sh [--agent claude|pi|both] [--skip-image-build] [-h|--help]
+  ./install.sh [--agent claude|pi|both] [--default-model <slug>]
+               [--skip-image-build] [-h|--help]
 
 Опції:
   --agent <claude|pi|both>  які лончери встановлювати (за замовчуванням: both)
+  --default-model <slug>    дефолтна модель pic/pid (інакше питається
+                            інтрактивно; без TTY — зберігається наявна або
+                            береться перша з каталогу)
   --skip-image-build        не будувати образи (потрібен робочий Docker;
                             без Docker — встановлюються лише файли)
   -h, --help                показати це довідкове повідомлення
@@ -40,11 +44,15 @@ step() { printf '\n▶ [%s] %s\n' "$1" "$2"; }
 # --- CLI parsing -------------------------------------------------------------------
 AGENT="both"
 SKIP_IMAGE_BUILD=0
+DEFAULT_MODEL_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --agent)
       [ $# -ge 2 ] || die "--agent вимагає значення (claude|pi|both)"
       AGENT="$2"; shift 2 ;;
+    --default-model)
+      [ $# -ge 2 ] || die "--default-model вимагає значення (slug)"
+      DEFAULT_MODEL_ARG="$2"; shift 2 ;;
     --skip-image-build) SKIP_IMAGE_BUILD=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "Невідомий аргумент: $1 (./install.sh --help)" ;;
@@ -60,8 +68,8 @@ case "$AGENT" in
   *)      die "--agent приймає лише claude, pi або both (отримано: $AGENT)" ;;
 esac
 
-# --- 1/9. Docker availability ---------------------------------------------------------
-step "1/9" "Перевірка доступності Docker..."
+# --- 1/10. Docker availability ---------------------------------------------------------
+step "1/10" "Перевірка доступності Docker..."
 HAVE_DOCKER=0
 if docker info >/dev/null 2>&1; then
   HAVE_DOCKER=1
@@ -90,21 +98,52 @@ else
   fi
 fi
 
-# --- 2/9. Stack files ---------------------------------------------------------------
-step "2/9" "Копіювання файлів стеку у $INSTALL_DIR..."
+# --- 2/10. Stack files ---------------------------------------------------------------
+step "2/10" "Копіювання файлів стеку у $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR"
+
+# catalog/models.conf — ГЕНЕРУЄТЬСЯ (catalog/generate-models.sh) і не зберігається
+# у репо. Перед оновленням ховаємо попередню копію: генерація merge-ить з нею
+# (зберігає slug/порт/flags/note існуючих моделей, додає нові з upstream).
+GEN_TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$GEN_TMP_DIR"' EXIT
+PREV_MODELS_CONF=""
+if [ -f "$INSTALL_DIR/catalog/models.conf" ]; then
+  cp "$INSTALL_DIR/catalog/models.conf" "$GEN_TMP_DIR/models.conf.prev"
+  PREV_MODELS_CONF="$GEN_TMP_DIR/models.conf.prev"
+fi
+
 # If install.sh itself is run from an installed copy, refreshing in place is a
 # no-op; skip the rm/cp cycle in that case (never delete the target blindly).
 if [ "$REPO_ROOT" != "$INSTALL_DIR" ]; then
   # Clean update: remove old copies, keep the user's .env untouched.
   rm -rf "$INSTALL_DIR/lib" "$INSTALL_DIR/catalog" "$INSTALL_DIR/agents"
   cp -R "$REPO_ROOT/lib" "$REPO_ROOT/catalog" "$REPO_ROOT/agents" "$INSTALL_DIR/"
+  # Локальна копія models.conf у репо — лише dev-артефакт тестів (.gitignore);
+  # у встановленому стеці вона має з'явитися ВИЛЮЧНО від генерації нижче.
+  rm -f "$INSTALL_DIR/catalog/models.conf"
 fi
 if [ -f "$REPO_ROOT/.env.example" ]; then
   cp "$REPO_ROOT/.env.example" "$INSTALL_DIR/.env.example"
 fi
 
-# Validate the catalog right after copying (before any docker/build step) so a
+# Генерація каталогу моделей з upstream Splash (та сама логіка отримання списку,
+# що й у list-models.sh) + append-only доповнення pi-tuning для нових slug.
+GEN_ARGS=(--out "$INSTALL_DIR/catalog/models.conf"
+          --pi-conf "$INSTALL_DIR/agents/pi/pi-models.conf")
+if [ -n "$PREV_MODELS_CONF" ]; then
+  GEN_ARGS+=(--prev "$PREV_MODELS_CONF")
+fi
+if bash "$INSTALL_DIR/catalog/generate-models.sh" "${GEN_ARGS[@]}"; then
+  : # Генерація самостійко логує summary (stdout).
+elif [ -n "$PREV_MODELS_CONF" ]; then
+  cp "$PREV_MODELS_CONF" "$INSTALL_DIR/catalog/models.conf"
+  warn "не вдалося оновити каталог з upstream — відновлено попередню копію models.conf"
+else
+  die "не вдалося згенерувати catalog/models.conf і попередня копія відсутня (перевірте мережу або кеш ${TMPDIR:-/tmp}/splash-models-cache.txt)"
+fi
+
+# Validate the catalog right after generating (before any docker/build step) so a
 # broken catalog fails fast. catalog_validate returns 0 on success, 1 otherwise.
 # shellcheck source=catalog/models.conf
 . "$INSTALL_DIR/catalog/models.conf"
@@ -112,8 +151,91 @@ if ! catalog_validate; then
   die "каталог моделей пошкоджено (дубльовані порти/slug або недійсні рядки) — деталі див. вище"
 fi
 
-# --- 3/9. Volumes ---------------------------------------------------------------------
-step "3/9" "Створення docker-томів..."
+# --- 3/10. Дефолтна модель (вибір користувача) -----------------------------------------
+# Запис у $INSTALL_DIR/agent-stack.conf (KEY=VALUE, source-ить лончери pic/pid).
+# Файл лежить у КОРЕНІ INSTALL_DIR, тож оновлення (rm лише lib/catalog/agents)
+# його не чіпає, а uninstall видаляє разом з INSTALL_DIR.
+step "3/10" "Дефолтна модель..."
+DEFAULT_MODEL_CONF="$INSTALL_DIR/agent-stack.conf"
+
+# model_picker — у lib/common.sh (встановлена копія). Source-безпечний
+# (double-source guard); die/info/warn у ньому ідентичні локальним.
+# shellcheck source=lib/common.sh
+. "$INSTALL_DIR/lib/common.sh"
+
+# Наявне значення (повторне встановлення) — читаємо ЯК ДАНІ, без source.
+conf_current=""
+if [ -f "$DEFAULT_MODEL_CONF" ]; then
+  conf_current="$(sed -n 's/^DEFAULT_MODEL=//p' "$DEFAULT_MODEL_CONF" | tail -n 1)"
+fi
+
+pick_default_model_interactive() {
+  # Встановлює глобальну змінну PICKED_DEFAULT; до 3 спроб, далі —
+  # фолбек на першу модель каталогу (інсталяція не падає через вибір).
+  local tries=0
+  while [ "$tries" -lt 3 ]; do
+    tries=$((tries + 1))
+    if PICKED_DEFAULT="$(model_picker)"; then
+      return 0
+    fi
+  done
+  PICKED_DEFAULT=""
+}
+
+if [ -n "$DEFAULT_MODEL_ARG" ]; then
+  if ! catalog_get "$DEFAULT_MODEL_ARG" 1 >/dev/null 2>&1; then
+    die "Модель '$DEFAULT_MODEL_ARG' не знайдена у каталозі. Доступні: $(catalog_slugs | tr '\n' ' ')"
+  fi
+  CHOSEN_DEFAULT="$DEFAULT_MODEL_ARG"
+elif [ ! -t 0 ]; then
+  # Неінтерактивно: зберегти наявну модель (якщо вона досі в каталозі)
+  # або узяти першу з каталогу.
+  if [ -n "$conf_current" ] && catalog_get "$conf_current" 1 >/dev/null 2>&1; then
+    CHOSEN_DEFAULT="$conf_current"
+    info "неінтерактивний режим — лишаю чинну дефолтну модель: $CHOSEN_DEFAULT"
+  else
+    # Без пайпа на head: pipefail + SIGPIPE в head вбив би скрипт (rc 141).
+    CHOSEN_DEFAULT="$(catalog_slugs)"
+    CHOSEN_DEFAULT="${CHOSEN_DEFAULT%%$'\n'*}"
+    warn "неінтерактивний режим і наявної дефолтної моделі немає — беру першу з каталогу: $CHOSEN_DEFAULT (змінити: ./install.sh --default-model <slug>)"
+  fi
+else
+  # Інтерактивно: спитати, чи лишити чинну; інакше — меню вибору.
+  CHOSEN_DEFAULT=""
+  if [ -n "$conf_current" ] && catalog_get "$conf_current" 1 >/dev/null 2>&1; then
+    printf 'Поточна дефолтна модель: %s\n' "$conf_current"
+    printf 'Залишити її? [Enter — так, n — обрати іншу]: '
+    keep_ans=""
+    if IFS= read -r keep_ans && [ "$keep_ans" != "n" ] && [ "$keep_ans" != "N" ]; then
+      CHOSEN_DEFAULT="$conf_current"
+    fi
+  fi
+  if [ -z "$CHOSEN_DEFAULT" ]; then
+    pick_default_model_interactive
+    if [ -n "$PICKED_DEFAULT" ]; then
+      CHOSEN_DEFAULT="$PICKED_DEFAULT"
+    else
+      CHOSEN_DEFAULT="$(catalog_slugs)"
+      CHOSEN_DEFAULT="${CHOSEN_DEFAULT%%$'\n'*}"
+      warn "модель не вибрано — беру першу з каталогу: $CHOSEN_DEFAULT"
+    fi
+  fi
+fi
+
+if ! catalog_get "$CHOSEN_DEFAULT" 1 >/dev/null 2>&1; then
+  die "невалідний slug дефолтної моделі: '$CHOSEN_DEFAULT'"
+fi
+{
+  printf '# claude-agent-stack — налаштування стеку (створює install.sh).\n'
+  printf '# Дефолтна модель для лончерів pic/pid; перевизначається env\n'
+  printf '# PIC_DEFAULT_MODEL / PID_DEFAULT_MODEL.\n'
+  printf 'DEFAULT_MODEL=%s\n' "$CHOSEN_DEFAULT"
+} > "$DEFAULT_MODEL_CONF"
+chmod 644 "$DEFAULT_MODEL_CONF"
+info "дефолтна модель: $CHOSEN_DEFAULT (записано у $DEFAULT_MODEL_CONF)"
+
+# --- 4/10. Volumes ---------------------------------------------------------------------
+step "4/10" "Створення docker-томів..."
 if [ "$HAVE_DOCKER" -eq 1 ]; then
   docker volume create agent-shared >/dev/null
   if [ "$WANT_CLAUDE" -eq 1 ]; then docker volume create claude-agent-state >/dev/null; fi
@@ -122,8 +244,8 @@ else
   info "пропущено (Docker недоступний)"
 fi
 
-# --- 4/9. Images ------------------------------------------------------------------------
-step "4/9" "Побудова образів..."
+# --- 5/10. Images ------------------------------------------------------------------------
+step "5/10" "Побудова образів..."
 if [ "$HAVE_DOCKER" -eq 1 ] && [ "$SKIP_IMAGE_BUILD" -eq 0 ]; then
   # Build from the INSTALLED copy so the images match the installed layout.
   if [ "$WANT_CLAUDE" -eq 1 ]; then
@@ -140,10 +262,10 @@ else
   info "пропущено (--skip-image-build або Docker недоступний)"
 fi
 
-# --- 5/9. State-volume seeding ------------------------------------------------------------
+# --- 6/10. State-volume seeding ------------------------------------------------------------
 # claude-agent-state: дефолтні skills (plugins/skills -> <config>/skills)
 # pi-agent-state:     плагіни pi (extensions/skills/AGENTS.md + дефолтний конфіг)
-step "5/9" "Сідинг томів стану..."
+step "6/10" "Сідинг томів стану..."
 if [ "$WANT_CLAUDE" -eq 1 ]; then
   if [ "$HAVE_DOCKER" -eq 1 ]; then
     AGENT_STACK_HOME="$INSTALL_DIR" bash "$INSTALL_DIR/agents/claude/seed-claude-state.sh"
@@ -159,8 +281,8 @@ if [ "$WANT_PI" -eq 1 ]; then
   fi
 fi
 
-# --- 6/9. Launchers -----------------------------------------------------------------------
-step "6/9" "Встановлення лончерів у $BIN_DIR..."
+# --- 7/10. Launchers -----------------------------------------------------------------------
+step "7/10" "Встановлення лончерів у $BIN_DIR..."
 mkdir -p "$BIN_DIR"
 
 # install_launcher <src> <dst>: keep a .bak of a differing previous version.
@@ -188,7 +310,7 @@ if [ "$WANT_PI" -eq 1 ]; then
   fi
 fi
 
-# --- 7/9. Claude Code (host): default skills + statusLine ------------------------------
+# --- 8/10. Claude Code (host): default skills + statusLine ------------------------------
 # 1) skills: merge-copy agents/claude/plugins/skills/ у ~/.claude/skills/ —
 #    однакові імена перезаписуються, ЧУЖІ (власні) skills користувача ніколи
 #    не видаляються; маніфест .agent-stack-skills забезпечує surgical uninstall.
@@ -198,7 +320,7 @@ fi
 #      - no node            -> warn with manual instructions, continue;
 #      - user has a DIFFERENT statusLine -> warn and skip (never clobber);
 #      - absent / already ours -> set/refresh, backing the file up once first.
-step "7/9" "Налаштування Claude Code (host): skills + statusLine..."
+step "8/10" "Налаштування Claude Code (host): skills + statusLine..."
 SKILLS_SRC="$INSTALL_DIR/agents/claude/plugins/skills"
 HOST_SKILLS="$HOME/.claude/skills"
 SKILLS_MANIFEST="$HOST_SKILLS/.agent-stack-skills"
@@ -279,8 +401,8 @@ else
   esac
 fi
 
-# --- 8/9. PATH -----------------------------------------------------------------------------
-step "8/9" "Перевірка PATH у $ZSHRC..."
+# --- 9/10. PATH -----------------------------------------------------------------------------
+step "9/10" "Перевірка PATH у $ZSHRC..."
 case ":$PATH:" in
   *":$HOME/.local/bin:"*)
     info "$HOME/.local/bin уже у PATH — нічого не змінюю" ;;
@@ -296,8 +418,8 @@ case ":$PATH:" in
     fi ;;
 esac
 
-# --- 9/9. .env + alias conflicts ----------------------------------------------------------------
-step "9/9" "Налаштування .env..."
+# --- 10/10. .env + alias conflicts ----------------------------------------------------------------
+step "10/10" "Налаштування .env..."
 if [ ! -f "$INSTALL_DIR/.env" ]; then
   if [ -f "$INSTALL_DIR/.env.example" ]; then
     cp "$INSTALL_DIR/.env.example" "$INSTALL_DIR/.env"
@@ -321,6 +443,7 @@ printf '   Стек:    %s\n' "$INSTALL_DIR"
 if [ "$WANT_CLAUDE" -eq 1 ]; then printf '   Лончер:  %s/pic\n' "$BIN_DIR"; fi
 if [ "$WANT_PI" -eq 1 ]; then printf '   Лончер:  %s/pid\n' "$BIN_DIR"; fi
 printf '\nНаступні кроки:\n'
+printf '  • дефолтна модель: %s (agent-stack.conf; змінити: install.sh --default-model <slug> або env PIC_DEFAULT_MODEL/PID_DEFAULT_MODEL)\n' "$CHOSEN_DEFAULT"
 printf '  • відкрийте новий термінал або виконайте: source %s\n' "$ZSHRC"
 if [ "$WANT_CLAUDE" -eq 1 ]; then printf '  • запустіть: pic\n'; fi
 if [ "$WANT_CLAUDE" -eq 1 ]; then

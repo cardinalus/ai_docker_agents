@@ -25,14 +25,18 @@ usage() {
 бездіяльністю.
 
 Опції:
-  --model <slug>   модель із каталогу (за замовчуванням: $PID_DEFAULT_MODEL
-                   або qwen4)
+  --model <slug>   модель із каталогу (одразу, без меню)
+  --model          інтрактивний вибір моделі зі списку каталогу
   gc               очистити всі порожні splash-сервери
   -h, --help       показати це довідкове повідомлення
 
+Без ключа — дефолтна модель. Пріоритет:
+  PID_DEFAULT_MODEL > DEFAULT_MODEL з agent-stack.conf (задається в install.sh)
+  > qwen4 > перший запис каталогу.
+
 Усі інші аргументи передаються pi без змін.
 Змінні середовища:
-  PID_DEFAULT_MODEL  модель за замовчуванням
+  PID_DEFAULT_MODEL  модель за замовчуванням (перевизначає agent-stack.conf)
   PID_IMAGE          образ контейнера (за замовчуванням: pi-agent)
   PI_STATE_IMAGE     образ хелпера для запису конфігу у том (за замовчуванням: alpine)
   AGENT_STACK_HOME   корінь стеку (перевизначає автопошук)
@@ -79,8 +83,33 @@ PI_IMAGE="${PID_IMAGE:-pi-agent}"
 PI_STATE_IMAGE="${PI_STATE_IMAGE:-alpine}"
 PI_STATE_VOL="pi-agent-state"
 
+# --- Stack config (agent-stack.conf) ---------------------------------------------
+# STACK_ROOT-рівневий конфіг (створює install.sh): DEFAULT_MODEL — дефолтна
+# модель, обрана користувачем під час встановлення. Опційний; source безпечний
+# (власний файл стеку у INSTALL_DIR). Env PID_DEFAULT_MODEL лишається вищим за
+# пріоритетом — тому читаємо конфіг ЛИШЕ якщо env не задано.
+STACK_CONF="$stack_root/agent-stack.conf"
+conf_default_model=""
+if [ -z "${PID_DEFAULT_MODEL:-}" ] && [ -f "$STACK_CONF" ]; then
+  # shellcheck source=/dev/null
+  . "$STACK_CONF"
+  conf_default_model="${DEFAULT_MODEL:-}"
+fi
+
 # --- CLI parsing ----------------------------------------------------------------
-slug="${PID_DEFAULT_MODEL:-qwen4}"
+# slug_explicit: модель закріплена явно (--model [slug] або PID_DEFAULT_MODEL) —
+# у цьому разі жодних фолбеків; відсутній slug = помилка. DEFAULT_MODEL з
+# agent-stack.conf — НЕ explicit: якщо slug зник з каталогу, діє фолбек на
+# першу доступну модель (каталог генерується з upstream і може змінитися).
+slug_explicit=0
+if [ -n "${PID_DEFAULT_MODEL:-}" ]; then
+  slug="$PID_DEFAULT_MODEL"
+  slug_explicit=1
+elif [ -n "$conf_default_model" ]; then
+  slug="$conf_default_model"
+else
+  slug="qwen4"
+fi
 
 if [ $# -gt 0 ]; then
   case "$1" in
@@ -94,9 +123,22 @@ if [ $# -gt 0 ]; then
       exit $?
       ;;
     --model)
-      [ $# -ge 2 ] || die "--model вимагає значення (slug)"
-      slug="$2"
-      shift 2
+      # --model <slug> — пряме значення (наступний аргумент не починається
+      # з '-'); --model без значення (кінець аргументів або далі прапорець) —
+      # інтрактивний вибір моделі зі списку каталогу.
+      if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then
+        slug="$2"
+        slug_explicit=1
+        shift 2
+      else
+        shift
+        if picked="$(model_picker)"; then
+          slug="$picked"
+          slug_explicit=1
+        else
+          die "модель не вибрано"
+        fi
+      fi
       ;;
   esac
 fi
@@ -105,6 +147,17 @@ if [ $# -gt 0 ]; then
   pi_args=("$@")
 else
   pi_args=()
+fi
+
+# Fresh installs: каталог генерується з upstream, тож дефолтного slug 'qwen4'
+# може не бути (похідний slug — напр. qwen4-35b-a3b). Фолбек на перший запис
+# каталогу, ЛИШЕ якщо модель не закріплена явно (--model / PID_DEFAULT_MODEL).
+if [ "$slug_explicit" -eq 0 ] && ! catalog_get "$slug" 3 >/dev/null 2>&1; then
+  first_slug="$(catalog_slugs | head -n1)"
+  if [ -n "$first_slug" ] && [ "$first_slug" != "$slug" ]; then
+    warn "дефолтна модель '$slug' відсутня в каталозі — беремо першу доступну: $first_slug"
+    slug="$first_slug"
+  fi
 fi
 
 # Validate slug against the catalog (die with the list of known slugs).

@@ -217,6 +217,80 @@ marker_read_all() {
   return 0
 }
 
+# --- Interactive model picker ---------------------------------------------------
+# model_picker
+#
+# Друкує нумерований список моделей каталогу (slug + note) на stderr і читає
+# вибір зі stdin: номер рядка АБО slug. Slug вибраної моделі — на stdout
+# (rc 0); помилка вибору (порожній ввод / EOF / невідоме значення) — rc 1
+# з поясненням на stderr. Викликаючий мусить спершу заsourcitи
+# catalog/models.conf (функції catalog_get/catalog_slugs) — сама бібліотека
+# каталог не тягне.
+#
+# Читає саме stdin (не /dev/tty), тож вибір можна задемонструвати/протестувати
+# через pipe: `echo 2 | pic --model`.
+model_picker() {
+  local slugs slug note choice i
+  slugs="$(catalog_slugs)"
+  if [ -z "$slugs" ]; then
+    printf '❌ Каталог моделей порожній\n' >&2
+    return 1
+  fi
+
+  printf 'Доступні моделі:\n' >&2
+  i=0
+  while IFS= read -r slug; do
+    [ -n "$slug" ] || continue
+    i=$((i + 1))
+    note="$(catalog_get "$slug" 5 2>/dev/null || true)"
+    if [ -n "$note" ]; then
+      printf '  %2d) %-28s %s\n' "$i" "$slug" "$note" >&2
+    else
+      printf '  %2d) %s\n' "$i" "$slug" >&2
+    fi
+  done <<EOF
+$slugs
+EOF
+
+  printf 'Модель (номер або slug; Enter/EOF — скасувати): ' >&2
+  if ! IFS= read -r choice; then
+    printf '\n' >&2
+    return 1
+  fi
+  # Жодних пробілів у виборі; порожній ввод = скасування.
+  choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
+  if [ -z "$choice" ]; then
+    return 1
+  fi
+
+  # Номер?
+  case "$choice" in
+    ''|*[!0-9]*)
+      # Не номер — спроба як slug.
+      if catalog_get "$choice" 1 >/dev/null 2>&1; then
+        printf '%s' "$choice"
+        return 0
+      fi
+      printf '❌ Модель не знайдена: %s\n' "$choice" >&2
+      return 1
+      ;;
+  esac
+
+  i=0
+  while IFS= read -r slug; do
+    [ -n "$slug" ] || continue
+    i=$((i + 1))
+    if [ "$i" -eq "$choice" ]; then
+      printf '%s' "$slug"
+      return 0
+    fi
+  done <<EOF
+$slugs
+EOF
+  printf '❌ Невірний номер: %s (має бути 1..%d)\n' "$choice" "$i" >&2
+  return 1
+}
+
 # --- Misc ---------------------------------------------------------------------
 # ts_now — echoes current epoch seconds.
 ts_now() {

@@ -276,6 +276,9 @@ STUB
 #   /health     -> rc 0 iff curl_health.txt == "ok", else rc 7
 #   /ready      -> rc 0 iff READY file exists, else rc 7
 #   /v1/models  -> prints curl_models.txt, rc 0
+#   raw.githubusercontent.com -> prints curl_readme.md (splash README for
+#                                generate-models.sh/list-models.sh), rc 0
+#                                iff the file exists, else rc 7
 #   anything else -> rc 7
 MOCK_DIR="${MOCK_DIR:?MOCK_DIR not set}"
 
@@ -300,6 +303,13 @@ case "$url" in
   */v1/models*)
     cat "$MOCK_DIR/curl_models.txt" 2>/dev/null
     exit 0
+    ;;
+  *raw.githubusercontent.com*)
+    if [ -f "$MOCK_DIR/curl_readme.md" ]; then
+      cat "$MOCK_DIR/curl_readme.md"
+      exit 0
+    fi
+    exit 7
     ;;
   *)
     exit 7

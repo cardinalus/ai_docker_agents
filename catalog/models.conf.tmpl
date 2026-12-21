@@ -1,6 +1,12 @@
 # ==========================================
 # Каталог моделей, підтримуваних Splash (https://github.com/incoai/splash)
 #
+# УВАГА: ЦЕЙ ФАЙЛ ГЕНЕРУЄТЬСЯ АВТОМАТИЧНО — install.sh викликає
+# catalog/generate-models.sh, який будує його з upstream-списку моделей
+# Splash (catalog/list-models.sh) з merge-ом попередньої копії.
+# НЕ редагуйте його вручну: правки буде перезаписано під час наступного
+# встановлення/оновлення. Файл внесено до .gitignore.
+#
 # Формат одного запису (рівно 5 полів):
 #   slug|model_id|port|flags|note
 #
@@ -9,7 +15,7 @@
 # port      — унікальний порт (1-65535) для splash serve
 # flags     — індивідуальні flags для splash serve ЦІЄЇ моделі
 #             (можуть бути порожніми; не містять '|')
-# note      — нотатка (не містим '|')
+# note      — нотатка (не містить '|')
 #
 # ВАЖЛИВО: не перевизначати без потреби те, що Splash налаштовує
 # для сімейства сам (--activations, --kv-format, draft DFlash2).
@@ -24,13 +30,7 @@ fi
 CATALOG_MODELS_SOURCED=1
 
 MODELS_CATALOG=(
-  "qwen4|unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M|8000|--activations bf16|Дефолтна модель Splash"
-  "qwen36|unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M|8001|--activations auto|Найшвидша: 175 tok/s на M5 Pro"
-  "qwen38|unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M|8002|--activations auto|Контекст auto: планувальник пам'яті"
-  "inkling|unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M|8003|--activations bf16|Легка: 68-79 tok/s"
-  "flash|ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0|8004|--activations auto|Експериментальний квант Q2_0"
-  "flint|unsloth/flint-GGUF:UD-Q4_K_XL|8005|--activations auto|Без YaRN: нативне вікно = максимум"
-  "ornith|unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL|8006||122B: ~80 ГБ ОЗП, не для 48 ГБ"
+__MODELS_ENTRIES__
 )
 
 # catalog_get <slug> <field>
@@ -40,8 +40,8 @@ MODELS_CATALOG=(
 catalog_get() {
   _cg_slug="$1"
   _cg_field="$2"
-  _cg_record=""
   _cg_entry=""
+  _cg_record=""
   for _cg_entry in "${MODELS_CATALOG[@]}"; do
     _cg_record=$(printf '%s' "$_cg_entry" | cut -d'|' -f1)
     if [ "$_cg_record" = "$_cg_slug" ]; then

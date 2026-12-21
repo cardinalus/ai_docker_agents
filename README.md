@@ -100,17 +100,18 @@ docker run --rm -v claude-agent-state:/data alpine sh   # далі: ls /data, ta
 ./install.sh --agent pi --skip-image-build  # лише файли, без побудови образів
 ```
 
-Що робить install.sh (9 кроків):
+Що робить install.sh (10 кроків):
 
 1. Перевіряє Docker (за потреби стартує OrbStack/Docker Desktop, чекає до `INSTALL_DOCKER_TIMEOUT_SEC` с, деф. 60 — корисно для CI / швидкого фолбеку без Docker; без Docker — лише `--skip-image-build`).
 2. Копіює `lib/`, `catalog/`, `agents/` у `~/.local/share/claude-agent-stack/`.
-3. Створює томи (`agent-shared` + залежно від `--agent`).
-4. Будує образи `claude-agent` / `pi-agent` (ARG `NPM_CACHE_BUST`; пропускається з `--skip-image-build`). Обидва Dockerfile приймають `--build-arg`-піни для відтворюваних збірок: `NODE_IMAGE`, `CLAUDE_CODE_VERSION` / `PI_VERSION`, `UV_IMAGE`, `DOCKER_CLI_IMAGE` (дефолти = latest, поточна поведінка).
-5. Сіє томи стану: `claude-agent-state` — дефолтними skills (`agents/claude/seed-claude-state.sh`), `pi-agent-state` — плагінами pi (`seed-state.sh`).
-6. Встановлює лончери `~/.local/bin/pic`, `~/.local/bin/pid` (`.bak` старої версії; smoke-тест `--help`).
-7. Налаштовує **Claude Code на хості**: (а) merge-копіює дефолтні skills у `~/.claude/skills/` (однакові імена перезаписуються, власні skills користувача ніколи не видаляються; маніфест `.agent-stack-skills` для surgical-uninstall); (б) statusLine (⚡ tok/s — хост-аналог pi-розширення `speed-meter`): обережний merge у `~/.claude/settings.json` через node (бек-ап `.bak-agent-stack`; ВЛАСНИЙ statusLine користувача ніколи не перезаписується — лише попередження; без node — інструкція вручну).
-8. Додає запис PATH у `~/.zshrc` (пропускає, якщо `~/.local/bin` уже у PATH).
-9. Створює `.env` з `.env.example` (chmod 600) і попереджає про старі аліаси `pic`/`pid`.
+3. Питає дефолтну модель (інтерактивний вибір зі списку каталогу; або `--default-model <slug>`; без TTY — зберігає наявну з `agent-stack.conf` або бере першу з каталогу) і записує її у `~/.local/share/claude-agent-stack/agent-stack.conf` (`DEFAULT_MODEL=<slug>`).
+4. Створює томи (`agent-shared` + залежно від `--agent`).
+5. Будує образи `claude-agent` / `pi-agent` (ARG `NPM_CACHE_BUST`; пропускається з `--skip-image-build`). Обидва Dockerfile приймають `--build-arg`-піни для відтворюваних збірок: `NODE_IMAGE`, `CLAUDE_CODE_VERSION` / `PI_VERSION`, `UV_IMAGE`, `DOCKER_CLI_IMAGE` (дефолти = latest, поточна поведінка).
+6. Сіє томи стану: `claude-agent-state` — дефолтними skills (`agents/claude/seed-claude-state.sh`), `pi-agent-state` — плагінами pi (`seed-state.sh`).
+7. Встановлює лончери `~/.local/bin/pic`, `~/.local/bin/pid` (`.bak` старої версії; smoke-тест `--help`).
+8. Налаштовує **Claude Code на хості**: (а) merge-копіює дефолтні skills у `~/.claude/skills/` (однакові імена перезаписуються, власні skills користувача ніколи не видаляються; маніфест `.agent-stack-skills` для surgical-uninstall); (б) statusLine (⚡ tok/s — хост-аналог pi-розширення `speed-meter`): обережний merge у `~/.claude/settings.json` через node (бек-ап `.bak-agent-stack`; ВЛАСНИЙ statusLine користувача ніколи не перезаписується — лише попередження; без node — інструкція вручну).
+9. Додає запис PATH у `~/.zshrc` (пропускає, якщо `~/.local/bin` уже у PATH).
+10. Створює `.env` з `.env.example` (chmod 600) і попереджає про старі аліаси `pic`/`pid`.
 
 `.env`:
 
@@ -123,19 +124,23 @@ docker run --rm -v claude-agent-state:/data alpine sh   # далі: ls /data, ta
 ## Використання
 
 ```bash
-pic                        # Claude Code, модель за замовчуванням (qwen4)
-pic --model flash          # інша модель з каталогу
+pic                        # Claude Code, дефолтна модель
+pic --model                # інтерактивний вибір моделі зі списку каталогу
+pic --model <slug>         # конкретна модель із каталогу (без меню)
 pic gc                     # зупинити splash-сервери без живих сесій
 pic --continue             # будь-які інші аргументи йдуть у claude без змін
 pic --help
 
 pid                        # pi, та сама модель за замовчуванням
-pid --model qwen36
+pid --model
+pid --model <slug>
 pid gc
 pid --help
 ```
 
-Змінні середовища лончерів: `PIC_DEFAULT_MODEL` / `PID_DEFAULT_MODEL` (дефолтна модель), `PIC_IMAGE` (деф. `claude-agent`), `PID_IMAGE` (деф. `pi-agent`), `PI_STATE_IMAGE` (деф. `alpine`), `AGENT_STACK_HOME` (корінь стеку), `IDLE_SHUTDOWN_SEC` (деф. 180), `SPLASH_READY_TIMEOUT` (деф. 600), `SPLASH_FOREIGN_READY_TIMEOUT` (деф. 60 — скільки чекати на зовнішній splash-сервер, що ще завантажує ваги; збільшуйте для великих моделей).
+**Дефолтна модель** задається під час встановлення: install.sh показує список моделей каталогу і записує вибір у `~/.local/share/claude-agent-stack/agent-stack.conf` (`DEFAULT_MODEL=<slug>`); або неінтерактивно — `./install.sh --default-model <slug>`. Пріоритет при запуску: `--model <slug>` → `--model` (меню) → `PIC_DEFAULT_MODEL` / `PID_DEFAULT_MODEL` → `DEFAULT_MODEL` з `agent-stack.conf` → `qwen4` → перший запис каталогу.
+
+Змінні середовища лончерів: `PIC_DEFAULT_MODEL` / `PID_DEFAULT_MODEL` (дефолтна модель; перевизначають `agent-stack.conf`), `PIC_IMAGE` (деф. `claude-agent`), `PID_IMAGE` (деф. `pi-agent`), `PI_STATE_IMAGE` (деф. `alpine`), `AGENT_STACK_HOME` (корінь стеку), `IDLE_SHUTDOWN_SEC` (деф. 180), `SPLASH_READY_TIMEOUT` (деф. 600), `SPLASH_FOREIGN_READY_TIMEOUT` (деф. 60 — скільки чекати на зовнішній splash-сервер, що ще завантажує ваги; збільшуйте для великих моделей).
 
 `pid` під час кожного запуску переписує `settings.json`/`models.json` у томі `pi-agent-state` (конфігурація моделі — у томі, хост лишається чистим).
 
@@ -158,29 +163,48 @@ catalog/list-models.sh --format tsv|json
 catalog/list-models.sh --refresh            # ігнорувати кеш
 ```
 
-Увага: це upstream-список з README incoai/splash; локальний каталог стеку — `catalog/models.conf`.
+Увага: це upstream-список з README incoai/splash. Локальний каталог стеку
+(`catalog/models.conf`) генерується з цього списку під час install.sh —
+див. «Каталог моделей» нижче.
 
 ## Каталог моделей
 
-`catalog/models.conf` (формат запису: `slug|model_id|port|flags|note`):
+`catalog/models.conf` — **генерований** файл (у `.gitignore`): install.sh
+будує його з upstream-списку Splash (`catalog/list-models.sh`, кеш 24 год)
+під час кожного встановлення/оновлення через `catalog/generate-models.sh`,
+merge-ючи з попередньою копією:
 
-| slug | model_id | порт | flags | нотатка |
-|---|---|---|---|---|
-| `qwen4` | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 8000 | `--activations bf16` | дефолтна модель |
-| `qwen36` | `unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M` | 8001 | `--activations auto` | найшвидша: 175 tok/s на M5 Pro |
-| `qwen38` | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M` | 8002 | `--activations auto` | контекст auto: планувальник пам'яті |
-| `inkling` | `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 8003 | `--activations bf16` | легка: 68–79 tok/s |
-| `flash` | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 8004 | `--activations auto` | експериментальний квант Q2_0 |
-| `flint` | `unsloth/flint-GGUF:UD-Q4_K_XL` | 8005 | `--activations auto` | без YaRN: нативне вікно = максимум |
-| `ornith` | `unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL` | 8006 | — | 122B: ~80 ГБ ОЗП, не для 48 ГБ |
+- записи моделей, які є в upstream, **зберігаються як є** (slug, порт,
+  flags, note — включно з ручним curation);
+- нові моделі отримують slug, похідний від назви (напр. `Qwen4-35B-A3B` →
+  `qwen4-35b-a3b`; групи на кшталт `(including ...)` відкидаються),
+  наступний вільний порт (старт від 8000), порожні flags (дефолти Splash),
+  note = upstream-назва;
+- моделі, яких уже немає в upstream, з каталогу **прибираються** (генератор
+  згадує їх у виводі);
+- `agents/pi/pi-models.conf` **доповнюється** (append-only) tuning-записами
+  для нових slug (дефолти: контекст 128K); наявні записи (уключині
+  curated-значення) не чіпаються.
 
-Як додати модель:
+Формат запису: `slug|model_id|port|flags|note` (slug — `[a-z0-9-]+`, slug
+і порти унікальні; перевіряє `catalog_validate`). Не редагуйте
+`models.conf` вручну: правки буде перезаписано наступним
+встановленням/оновленням. Моделі поза upstream у каталог не потрапляють —
+джерел моделей є лише upstream Splash.
 
-1. `catalog/models.conf` — запис `slug|model_id|port|flags|note` (slug — `[a-z0-9-]+`, унікальні slug і порти; перевіряє `catalog_validate`).
-2. `agents/pi/pi-models.conf` — tuning для pi: `slug|context_window|max_tokens|reserve_tokens|keep_recent_tokens|model_name` (обов'язково, інакше `pid` відмовиться для цього slug).
-3. Перевірити: `bash tests/run.sh`.
+Перегенерувати каталог вручну (напр. щоб переглянути майбутні зміни):
 
-Не перевизначайте без потреби те, що splash налаштовує для сімейства сам (`--activations`, `--kv-format`, draft DFlash2).
+```bash
+catalog/generate-models.sh                                      # upstream -> stdout
+catalog/generate-models.sh --prev <old.conf> --out <new.conf>   # з merge
+```
+
+Опції: `--out FILE` (куди записати), `--pi-conf FILE` (доповнити pi-tuning),
+`--prev FILE` (merge-база), `--tsv FILE` (готовий список `назва<TAB>GGUF<TAB>MLX`
+замість запитів до upstream — для тестів/офлайну).
+
+Не перевизначайте без потреби те, що splash налаштовує для сімейства сам
+(`--activations`, `--kv-format`, draft DFlash2).
 
 ## Життєвий цикл моделі
 
@@ -215,8 +239,10 @@ catalog/list-models.sh --refresh            # ігнорувати кеш
 │   ├── splash.sh        # ensure_splash / wait_ready / stop_splash (PID-reuse guard)
 │   └── lifecycle.sh     # session_count, timer_check, spawn_idle_timer, splash_gc
 ├── catalog/
-│   ├── models.conf      # каталог моделей (source як дані, bash 3.2)
-│   └── list-models.sh   # upstream-список моделей splash (кеш 24 год)
+│   ├── models.conf.tmpl   # шаблон каталогу (для generate-models.sh)
+│   ├── generate-models.sh # генерація models.conf з upstream (install.sh)
+│   ├── list-models.sh     # upstream-список моделей splash (кеш 24 год)
+│   └── models.conf        # ЗГЕНЕРОВАНИЙ (.gitignore; не редагувати)
 ├── agents/
 │   ├── claude/
 │   │   ├── pic.sh       # лончер pic
@@ -235,7 +261,8 @@ catalog/list-models.sh --refresh            # ігнорувати кеш
 │       └── plugins/     # extensions/, skills/, AGENTS.md (+ README.md, довідкові txt)
 └── tests/
     ├── run.sh           # офлайн-тести
-    └── mock_docker.sh   # моки docker/splash/curl
+    ├── mock_docker.sh   # моки docker/splash/curl (curl — і README-фікстури)
+    └── fixtures/        # зразки upstream-списків для тестів генерації
 ```
 
 Тести (без реального Docker, splash і мережі — усе через моки `tests/mock_docker.sh`):

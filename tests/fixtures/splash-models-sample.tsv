@@ -1,0 +1,4 @@
+Qwen4	unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M	unsloth/Qwen4-35B-A3B-MLX-4bit
+Qwen3.6 35B-A3B	unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M	unsloth/Qwen3.6-35B-A3B-MLX-4bit
+Inkling 2 Mini	unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M	unsloth/Inkling-2-Mini-MLX-4bit
+Tiny Model	test/Tiny-GGUF:Q4	test/Tiny-MLX-4bit
