@@ -122,8 +122,12 @@ splash_start() {
   #      exec, тож навіть без setsid Ctrl-C/терміальні сигнали не вбивають
   #      сервер. SIGTERM лишається дефолтним — це сигнал graceful-зупинки
   #      stop_splash (його ігнорувати ЗАБОРОНЕНО).
-  # $flags is INTENTIONALLY unquoted: it is a list of extra `splash serve`
-  # arguments from the catalog and must be word-split into separate args.
+  # $SPLASH_DEFAULT_FLAGS and $flags are INTENTIONALLY unquoted: each is a
+  # list of `splash serve` arguments and must be word-split into separate
+  # args. Defaults (model-INDEPENDENT flags) go FIRST, per-model catalog
+  # flags AFTER: family-specific --kv-format and any user curation live in
+  # the catalog record (field 4, seeded by generate-models.sh). Empty
+  # SPLASH_DEFAULT_FLAGS = no defaults.
   local detached=0
   if command -v perl >/dev/null 2>&1; then
     detached=1
@@ -133,14 +137,14 @@ splash_start() {
     trap '' HUP INT QUIT TSTP
     if [ "$detached" -eq 1 ]; then
       exec perl -e 'use POSIX; POSIX::setsid() or exit 1; exec @ARGV or exit 127;' \
-        splash serve --model "$model" --port "$port" $flags
+        splash serve --model "$model" --port "$port" $SPLASH_DEFAULT_FLAGS $flags
     fi
-    exec splash serve --model "$model" --port "$port" $flags
+    exec splash serve --model "$model" --port "$port" $SPLASH_DEFAULT_FLAGS $flags
   ) >>"$SPLASH_LOG" 2>&1 &
   pid=$!
 
   info "Запускаю splash ($slug) на порту $port, лог: $SPLASH_LOG"
-  stack_log "splash_start slug=$slug port=$port pid=$pid model=$model setsid=$detached"
+  stack_log "splash_start slug=$slug port=$port pid=$pid model=$model setsid=$detached catalog_flags=${flags:-none}"
 
   if ! wait_ready "$port" "$pid" "$SPLASH_READY_TIMEOUT"; then
     # Три різні форми невдачі — розрізняємо їх, щоб не писати маркер з мертвим pid:

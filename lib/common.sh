@@ -29,6 +29,25 @@ SPLASH_READY_TIMEOUT="${SPLASH_READY_TIMEOUT:-600}"
 SPLASH_LOG="${TMPDIR:-/tmp}/splash-serve.log"
 SPLASH_BASE_URL="http://127.0.0.1"
 
+# Default `splash serve` flags for EVERY stack-managed server — MODEL-INDEPENDENT
+# flags only (applied before the per-model catalog flags, so catalog curation
+# can extend them):
+#   --language-only              skip vision tower; image/PDF input rejected
+#   --max-memory 25G             explicit Metal-allocation ceiling instead of auto
+#   --max-cache-disk 0           SSD KV cache off (no /var/folders bloat, no wear)
+#   --state-format bf16          recurrent state bf16 instead of fp32 (half the size)
+#   --max-concurrent-requests 3  3 lanes instead of the default 4 (less memory per
+#                                start, each request faster; fits the 25G ceiling)
+# FAMILY-SPECIFIC flags (e.g. --kv-format: nvfp4 on Qwen4-35B-A3B,
+# q4_gs32_zpf16 on Muse Glimmer — splash REFUSES 4-bit formats on other
+# families) do NOT go here: they live in the catalog record's flags field
+# (field 4), seeded per family by generate-models.sh. RULE: a flag you vary
+# per model must not be duplicated here — keep it only in the catalog record.
+# Override or disable from the environment (SPLASH_DEFAULT_FLAGS="" = no
+# defaults). NOTE: `${VAR-default}` WITHOUT the colon — an empty-but-SET value
+# must win over the default (with `:-` an empty env would silently re-arm it).
+SPLASH_DEFAULT_FLAGS="${SPLASH_DEFAULT_FLAGS---language-only --max-memory 25G --max-cache-disk 0 --state-format bf16 --max-concurrent-requests 3}"
+
 # --- Logging -----------------------------------------------------------------
 die() {
   printf '❌ %s\n' "$1" >&2

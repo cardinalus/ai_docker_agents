@@ -11,11 +11,15 @@
 #      list-models.sh (--refresh --format tsv) або з готового TSV
 #      (--tsv FILE — офлайн/тести).
 #   2. Merge з попередньою копією каталогу (--prev FILE):
-#      - запис із тим самим model_id ЗБЕРІГАЄТЬСЯ повністю (slug, порт,
-#        flags, note — включно з ручним curation);
+#      - запис із тим самим model_id ЗБЕРІГАЄТЬСЯ (slug, порт, flags, note —
+#        ручна curation недоторканна); виключення: якщо flags ЗАЛИШИЛИСЬ
+#        ПОРОЖНІМИ (= не курсовані) і родина моделі має відомий 4-bit KV —
+#        flags засіваються (міграція; явні значення, включно з --kv-format,
+#        завжди перемагають);
 #      - нова модель: slug похідний від назви (див. slug_from_name),
-#        порт = max(використані)+1 (старт від 8000), flags порожні
-#        (дефолти Splash), note = upstream-назва.
+#        порт = max(використані)+1 (старт від 8000), flags — family-specific
+#        4-bit KV (див. family_kv_flags; інші родини — порожньо = дефолтний
+#        int8 Splash), note = upstream-назва.
 #   3. Записів, яких немає в upstream, у новому каталозі НЕМАЄ
 #      (каталог дзеркалить upstream); генератор згадує їх у summary.
 #   4. --pi-conf FILE: pi-models.conf доповнюється tuning-записами
@@ -116,6 +120,21 @@ sanitize_field() {
 # field_count <record> — кількість полів, розділених '|'.
 field_count() {
   printf '%s' "$1" | awk -F'|' '{print NF}'
+}
+
+# family_kv_flags <model_id> — 4-bit KV-формат за родиною моделі (бо splash
+# відхиляє 4-bit для всіх родин, крім тих, де він є рідним для тренування):
+#   Qwen4-35B-A3B  → --kv-format nvfp4          (~1.7× контексту в тій самій KV-пам'яті)
+#   Muse-Glimmer   → --kv-format q4_gs32_zpf16
+#   інші родини    → (порожньо; splash сам візьме дефолтний int8)
+# Мапа живе ТУТ (генератор), щоб пер-модельні flags були видимі та керовані
+# у catalog/models.conf (поле 4): splash_start лише дописує flags запису після
+# глобальних дефолтів — жодного коду-мапи в lib/.
+family_kv_flags() {
+  case "$1" in
+    *Qwen4-35B-A3B*) printf -- '--kv-format nvfp4' ;;
+    *Muse-Glimmer*)  printf -- '--kv-format q4_gs32_zpf16' ;;
+  esac
 }
 
 # --- 1. Upstream-список (назва \t GGUF \t MLX) -------------------------------------
@@ -265,6 +284,17 @@ EOF_MATCH_PREV
   fi
 
   if [ -n "$matched" ]; then
+    # Міграція family kv-format: у ЗБЕРЕЖЕНОГО запису flags ПОРОЖНІ (= не
+    # курсовані) і родина моделі має відомий 4-bit токен — сіємо його.
+    # Явні flags (включно з будь-яким --kv-format) недоторканні: курсуція
+    # завжди перемагає сідинг.
+    _m_flags="$(printf '%s' "$matched" | cut -d'|' -f4)"
+    if [ -z "$_m_flags" ]; then
+      _m_seed="$(family_kv_flags "$m_gguf")"
+      if [ -n "$_m_seed" ]; then
+        matched="$(printf '%s' "$matched" | cut -d'|' -f1-3)|${_m_seed}|$(printf '%s' "$matched" | cut -d'|' -f5)"
+      fi
+    fi
     printf '%s\n' "$matched" >> "$records_file"
     kept_ids="$kept_ids$m_gguf|"
     kept=$((kept + 1))
@@ -294,7 +324,7 @@ EOF_MATCH_PREV
   used_ports="$used_ports$new_port|"
 
   note="$(sanitize_field "$m_name")"
-  printf '%s\n' "$cand|$m_gguf|$new_port||$note" >> "$records_file"
+  printf '%s\n' "$cand|$m_gguf|$new_port|$(family_kv_flags "$m_gguf")|$note" >> "$records_file"
   added=$((added + 1))
 done <<EOF_UPSTREAM_MAIN
 $upstream_tsv

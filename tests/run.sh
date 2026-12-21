@@ -135,7 +135,7 @@ reset_state() {
     fi
   done
   rm -f "$MOCK_DIR"/splash-*.pid "$MOCK_DIR"/shared/splash-*.owner "$MOCK_DIR"/READY \
-    "$MOCK_DIR"/detach-diag.txt
+    "$MOCK_DIR"/detach-diag.txt "$MOCK_DIR"/detach-args.txt
   : > "$MOCK_DIR/kills.log"
   : > "$MOCK_DIR/volumes-rm.log"
   : > "$MOCK_DIR/run-count.log"
@@ -710,8 +710,8 @@ test_generate_models_pure() {
   assert_rc "$rc" 0 "generate-models (чиста): rc 0"
 
   body="$(cat "$out")"
-  assert_contains "$body" '"qwen4|unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M|8000||Qwen4"' \
-    "generate-models: slug qwen4, порт 8000, note=назва, flags порожні"
+  assert_contains "$body" '"qwen4|unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M|8000|--kv-format nvfp4|Qwen4"' \
+    "generate-models: slug qwen4, порт 8000, note=назва, flags: засіяно --kv-format nvfp4"
   assert_contains "$body" '"qwen36-35b-a3b|unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M|8001||Qwen3.6 35B-A3B"' \
     "generate-models: 'Qwen3.6 35B-A3B' -> qwen36-35b-a3b, порт 8001"
   assert_contains "$body" '"qwen4-2|test/Dup-Slug-GGUF:Q4|8002||Qwen4!"' \
@@ -792,7 +792,7 @@ test_generate_models_atomicity() {
     >"$MOCK_DIR/gen.log" 2>&1
   rc=$?
   assert_rc "$rc" 0 "атомарність: пошкоджений prev -> rc 0 (генерація без merge)"
-  assert_contains "$(cat "$out2")" '"qwen4|unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M|8000||Qwen4"' \
+  assert_contains "$(cat "$out2")" '"qwen4|unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M|8000|--kv-format nvfp4|Qwen4"' \
     "атомарність: чиста генерація попри пошкоджений prev"
   assert_contains "$(cat "$MOCK_DIR/gen.log")" "генерую без merge" \
     "атомарність: попередження про нечитаний prev"
@@ -1148,15 +1148,17 @@ test_list_models_snapshot_fallback() {
 #     чи закриття термінала більше не вбиває сервер (фікс інциденту 2026-12:
 #     IDE-термінал послав TERM/INT на групу, splash лишився у ній і помер).
 test_splash_start_detached() {
-  local rc out dpid my_pgid stub_pgid sigign i=0
+  local rc out dpid my_pgid stub_pgid sigign got i=0
 
   mkdir -p "$MOCK_DIR/detach-bin"
   cat > "$MOCK_DIR/detach-bin/splash" <<'STUB'
 #!/usr/bin/env bash
 # Стаб: фіксує власну pgrp + SigIgn (через /proc — у тестах є ps-СТАБ, який
-# підтримує лише lstart=, тож ps тут недоречний), пише pid-файл, живе 30 с.
-# Діагностика пишеться ОДНИМ записом у кінці (інакше тест може прочитати
-# напівзаповнений файл — гонка).
+# підтримує лише lstart=, тож ps тут недоречний) і ВЕСЬ argv, пише pid-файл,
+# живе 30 с. Діагностика пишеться ОДНИМ записом у кінці (інакше тест може
+# прочитати напівзаповнений файл — гонка).
+# argv — ПЕРШИМ рядком: цикл розбору нижче зсуває $@.
+printf '%s\n' "$@" > "$MOCK_DIR/detach-args.txt" 2>/dev/null
 port=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -1202,6 +1204,18 @@ STUB
   [ -n "$dpid" ]
   assert_rc $? 0 "detached: маркер містить pid стаба"
 
+  # argv: три дефолтні прапорці SPLASH_DEFAULT_FLAGS — в кінці командного
+  # рядка splash serve (у правильному порядку; flags каталогу порожні).
+  i=0
+  while [ ! -s "$MOCK_DIR/detach-args.txt" ] && [ "$i" -lt 40 ]; do
+    sleep 0.05; i=$((i + 1))
+  done
+  got="$(tail -n 9 "$MOCK_DIR/detach-args.txt" 2>/dev/null | tr '\n' ' ')"
+  got="${got% }"
+  assert_eq "$got" \
+    "--language-only --max-memory 25G --max-cache-disk 0 --state-format bf16 --max-concurrent-requests 3" \
+    "detached: SPLASH_DEFAULT_FLAGS у командному рядку (5 прапорців, порядок)"
+
   # pgid + SigIgn — через /proc (у тестах ps-СТАБ, тож ps недоречний;
   # не-Linux: обидві перевірки пропускаються з нотаткою).
   if [ -r "/proc/$$/stat" ]; then
@@ -1240,7 +1254,32 @@ STUB
     printf '  ! pgid/SigIgn-перевірки пропущено: /proc недоступний (не Linux)\n' >&2
   fi
 
-  # Прибрати стаб і маркер за собою.
+  # (Override) SPLASH_DEFAULT_FLAGS з env — саме він потрапляє в командний
+  # рядок замість дефолтів.
+  [ -n "$dpid" ] && kill -TERM "$dpid" 2>/dev/null
+  rm -f "$MOCK_DIR/detach-args.txt" "$MOCK_DIR/detach-diag.txt"
+  out="$(
+    PATH="$MOCK_DIR/detach-bin:$PATH"
+    SPLASH_READY_TIMEOUT=10
+    SPLASH_DEFAULT_FLAGS="--custom-flag"
+    splash_start tiny-model 2>&1
+  )"; rc=$?
+  assert_rc "$rc" 0 "detached-override: SPLASH_DEFAULT_FLAGS з env → rc 0"
+  i=0
+  while [ ! -s "$MOCK_DIR/detach-args.txt" ] && [ "$i" -lt 40 ]; do
+    sleep 0.05; i=$((i + 1))
+  done
+  got="$(tail -n 1 "$MOCK_DIR/detach-args.txt" 2>/dev/null)"
+  assert_eq "$got" "--custom-flag" \
+    "detached-override: кастомні прапорці замість дефолтних"
+
+  # (Resolution) порожнє значення env ВИМИКАЄ дефолти (${VAR-default} без
+  # двокрапки: empty-but-set має перемагати дефолт).
+  got="$(SPLASH_DEFAULT_FLAGS="" bash -c '. "$1"; printf "[%s]" "$SPLASH_DEFAULT_FLAGS"' _ "$ROOT/lib/common.sh")"
+  assert_eq "$got" "[]" "flags: SPLASH_DEFAULT_FLAGS=\"\" деактивує дефолти"
+
+  # Прибрати стаби і маркер за собою.
+  dpid="$(marker_get_field 8003 pid)"
   [ -n "$dpid" ] && kill -TERM "$dpid" 2>/dev/null
   sleep 0.2
   marker_remove 8003
@@ -1334,6 +1373,43 @@ test_stop_splash_veto() {
   wait "$sp_pid" 2>/dev/null || true
 }
 
+# 38. generate-models.sh: сідинг family kv-format для НОВИХ записів,
+#     МІГРАЦІЯ збережених записів з ПОРОЖНІМИ flags і пріоритет курсуції
+#     (явні flags — недоторканні).
+test_generate_models_kv_seed() {
+  local tsv prev out rc body
+  tsv="$MOCK_DIR/kv.tsv"; prev="$MOCK_DIR/kv.prev.conf"; out="$MOCK_DIR/kv.conf"
+
+  printf 'Qwen4\tunsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M\tmlx/a\n' > "$tsv"
+  printf 'Muse Glimmer\tmeta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K\tmlx/b\n' >> "$tsv"
+  printf 'Tiny Model\ttest/Tiny-GGUF:Q4\tmlx/c\n' >> "$tsv"
+
+  # prev: qwen4 з ПОРОЖНІМИ flags (→ міграція засіє nvfp4);
+  # tiny-model з ЯВНИМИ --kv-format int8 (→ курсуція, недоторканний).
+  cat > "$prev" <<'PREVEOF'
+MODELS_CATALOG=(
+  "qwen4|unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M|8000||Qwen4"
+  "tiny-model|test/Tiny-GGUF:Q4|8003|--kv-format int8|Tiny Model"
+)
+PREVEOF
+
+  bash "$ROOT/catalog/generate-models.sh" --tsv "$tsv" --prev "$prev" --out "$out" \
+    >"$MOCK_DIR/kv.log" 2>&1
+  rc=$?
+  assert_rc "$rc" 0 "kv-seed: rc 0"
+
+  body="$(cat "$out")"
+  # Міграція: збережений запис з порожніми flags + родина Qwen4 → nvfp4.
+  assert_contains "$body" '"qwen4|unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M|8000|--kv-format nvfp4|Qwen4"' \
+    "kv-seed: міграція — порожні flags + Qwen4 → --kv-format nvfp4"
+  # Курсуція: явні flags збережено ЯК Є.
+  assert_contains "$body" '"tiny-model|test/Tiny-GGUF:Q4|8003|--kv-format int8|Tiny Model"' \
+    "kv-seed: курсуція — явні flags недоторкані"
+  # Нова модель: Muse Glimmer → q4_gs32_zpf16 (порт: max(8000,8003)+1 = 8004).
+  assert_contains "$body" '"muse-glimmer|meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K|8004|--kv-format q4_gs32_zpf16|Muse Glimmer"' \
+    "kv-seed: нова Muse Glimmer → --kv-format q4_gs32_zpf16"
+}
+
 # --- Main ---------------------------------------------------------------------
 
 main() {
@@ -1376,6 +1452,7 @@ main() {
     test_generate_models_merge \
     test_generate_models_atomicity \
     test_generate_models_pi_sync \
+    test_generate_models_kv_seed \
     test_model_picker \
     test_install_default_model \
     test_splash_start_race \
