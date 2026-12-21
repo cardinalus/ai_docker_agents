@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+
+      - name: Shellcheck
+        run: |
+          find . -name '*.sh' -not -path './.venv/*' -not -path './.git/*' -exec shellcheck -S error -s bash {} +
+
+      - name: Tests
+        run: bash tests/run.sh

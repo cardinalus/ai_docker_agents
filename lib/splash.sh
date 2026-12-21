@@ -270,7 +270,7 @@ stop_splash() {
   waited=0
   while kill -0 "$pid" 2>/dev/null; do
     if [ "$waited" -ge 30 ]; then
-      warn "splash не встиг завершитись за 30s — маркер прибрано, процес може ще доdrain-уватись"
+      warn "splash не встиг завершитись за 30s — маркер прибрано, процес може ще виконувати drain"
       break
     fi
     sleep 1
