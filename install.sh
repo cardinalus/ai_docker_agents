@@ -98,30 +98,38 @@ else
   fi
 fi
 
-# --- 2/10. Stack files ---------------------------------------------------------------
-step "2/10" "Копіювання файлів стеку у $INSTALL_DIR..."
+# --- 2/10. Stack files (staging + атомарна заміна) ------------------------------------
+step "2/10" "Копіювання файлів стеку у $INSTALL_DIR (staging)..."
 mkdir -p "$INSTALL_DIR"
+
+# Staging: lib/catalog/agents спочатку копіюються у temp-каталог Усередині
+# INSTALL_DIR (та сама ФС → атомарні rename), каталог генерується і валідується
+# ТУТ, і лише потім каталоги атомарно замінюються з бек-апом .old і rollback'ом
+# у разі збою. Стан «встановлено наполовину» стає неможливим.
+rm -rf "$INSTALL_DIR"/.stage.* 2>/dev/null || true   # лишки перерваних запусків
+STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.stage.XXXXXX")"
+GEN_TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE_DIR" "$GEN_TMP_DIR"' EXIT
 
 # catalog/models.conf — ГЕНЕРУЄТЬСЯ (catalog/generate-models.sh) і не зберігається
 # у репо. Перед оновленням ховаємо попередню копію: генерація merge-ить з нею
 # (зберігає slug/порт/flags/note існуючих моделей, додає нові з upstream).
-GEN_TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$GEN_TMP_DIR"' EXIT
 PREV_MODELS_CONF=""
 if [ -f "$INSTALL_DIR/catalog/models.conf" ]; then
   cp "$INSTALL_DIR/catalog/models.conf" "$GEN_TMP_DIR/models.conf.prev"
   PREV_MODELS_CONF="$GEN_TMP_DIR/models.conf.prev"
 fi
 
+STAGED=0
 # If install.sh itself is run from an installed copy, refreshing in place is a
-# no-op; skip the rm/cp cycle in that case (never delete the target blindly).
+# no-op; skip the staging cycle in that case (never delete the target blindly).
 if [ "$REPO_ROOT" != "$INSTALL_DIR" ]; then
-  # Clean update: remove old copies, keep the user's .env untouched.
-  rm -rf "$INSTALL_DIR/lib" "$INSTALL_DIR/catalog" "$INSTALL_DIR/agents"
-  cp -R "$REPO_ROOT/lib" "$REPO_ROOT/catalog" "$REPO_ROOT/agents" "$INSTALL_DIR/"
+  # Clean update: fresh copies into stage; the user's .env stays untouched.
+  cp -R "$REPO_ROOT/lib" "$REPO_ROOT/catalog" "$REPO_ROOT/agents" "$STAGE_DIR/"
   # Локальна копія models.conf у репо — лише dev-артефакт тестів (.gitignore);
   # у встановленому стеці вона має з'явитися ВИЛЮЧНО від генерації нижче.
-  rm -f "$INSTALL_DIR/catalog/models.conf"
+  rm -f "$STAGE_DIR/catalog/models.conf"
+  STAGED=1
 fi
 if [ -f "$REPO_ROOT/.env.example" ]; then
   cp "$REPO_ROOT/.env.example" "$INSTALL_DIR/.env.example"
@@ -129,32 +137,92 @@ fi
 
 # Генерація каталогу моделей з upstream Splash (та сама логіка отримання списку,
 # що й у list-models.sh) + append-only доповнення pi-tuning для нових slug.
-GEN_ARGS=(--out "$INSTALL_DIR/catalog/models.conf"
-          --pi-conf "$INSTALL_DIR/agents/pi/pi-models.conf")
+# Цілі: stage (чисте оновлення) або on-place (оновлення з встановленої копії).
+if [ "$STAGED" -eq 1 ]; then
+  GEN_OUT="$STAGE_DIR/catalog/models.conf"
+  GEN_PI_CONF="$STAGE_DIR/agents/pi/pi-models.conf"
+  GEN_SCRIPT="$STAGE_DIR/catalog/generate-models.sh"
+else
+  GEN_OUT="$INSTALL_DIR/catalog/models.conf"
+  GEN_PI_CONF="$INSTALL_DIR/agents/pi/pi-models.conf"
+  GEN_SCRIPT="$INSTALL_DIR/catalog/generate-models.sh"
+fi
+GEN_ARGS=(--out "$GEN_OUT" --pi-conf "$GEN_PI_CONF")
 if [ -n "$PREV_MODELS_CONF" ]; then
   GEN_ARGS+=(--prev "$PREV_MODELS_CONF")
 fi
-if bash "$INSTALL_DIR/catalog/generate-models.sh" "${GEN_ARGS[@]}"; then
+if bash "$GEN_SCRIPT" "${GEN_ARGS[@]}"; then
   : # Генерація самостійко логує summary (stdout).
 elif [ -n "$PREV_MODELS_CONF" ]; then
-  cp "$PREV_MODELS_CONF" "$INSTALL_DIR/catalog/models.conf"
+  cp "$PREV_MODELS_CONF" "$GEN_OUT"
   warn "не вдалося оновити каталог з upstream — відновлено попередню копію models.conf"
 else
-  die "не вдалося згенерувати catalog/models.conf і попередня копія відсутня (перевірте мережу або кеш ${TMPDIR:-/tmp}/splash-models-cache.txt)"
+  die "не вдалося згенерувати catalog/models.conf і попередня копія відсутня (перевірте мережу, кеш ${TMPDIR:-/tmp}/splash-models-cache.txt або vendor-снапшот catalog/splash-models-snapshot.tsv)"
 fi
 
 # Validate the catalog right after generating (before any docker/build step) so a
 # broken catalog fails fast. catalog_validate returns 0 on success, 1 otherwise.
 # shellcheck source=catalog/models.conf
-. "$INSTALL_DIR/catalog/models.conf"
+. "$GEN_OUT"
 if ! catalog_validate; then
   die "каталог моделей пошкоджено (дубльовані порти/slug або недійсні рядки) — деталі див. вище"
 fi
 
+# --- Атомарна заміна lib/catalog/agents (stage → установлений стан) ------------------
+# Кожний mv — same-FS rename (stage створено усередині INSTALL_DIR). Збій на
+# будь-якій фазі → rollback: прибрано недонесене, відновлено .old-бек-апи.
+if [ "$STAGED" -eq 1 ]; then
+  # Crash-recovery: якщо попередній перерваний запуск лишив .old-бек-апи, а
+  # каталог відсутній (застав між фазами) — спершу відновлюємо попередній стан.
+  for d in lib catalog agents; do
+    if [ ! -d "$INSTALL_DIR/$d" ] && [ -d "$INSTALL_DIR/.$d.old" ]; then
+      mv "$INSTALL_DIR/.$d.old" "$INSTALL_DIR/$d"
+      info "crash-recovery: відновлено $INSTALL_DIR/$d з .$d.old"
+    fi
+  done
+  # Фаза 1: бек-ап наявних каталогів як .<name>.old.
+  BACKED_UP=""
+  for d in lib catalog agents; do
+    [ -d "$INSTALL_DIR/$d" ] || continue
+    rm -rf "$INSTALL_DIR/.$d.old"   # лишки перерваних запусків (каталог на місці)
+    # shellcheck disable=SC2086
+    if ! mv "$INSTALL_DIR/$d" "$INSTALL_DIR/.$d.old"; then
+      # shellcheck disable=SC2086
+      for d_old in $BACKED_UP; do
+        mv "$INSTALL_DIR/.$d_old.old" "$INSTALL_DIR/$d_old"
+      done
+      die "не вдалося створити бек-ап $INSTALL_DIR/$d — встановлення перервано, попередній стан не змінено"
+    fi
+    BACKED_UP="$BACKED_UP $d"
+  done
+  # Фаза 2: перенесення stage-каталогів на місце їхнього установки.
+  MOVED_IN=""
+  for d in lib catalog agents; do
+    [ -d "$STAGE_DIR/$d" ] || continue
+    # shellcheck disable=SC2086
+    if ! mv "$STAGE_DIR/$d" "$INSTALL_DIR/$d"; then
+      # shellcheck disable=SC2086
+      for d_new in $MOVED_IN; do rm -rf "$INSTALL_DIR/$d_new"; done
+      # shellcheck disable=SC2086
+      for d_old in $BACKED_UP; do
+        mv "$INSTALL_DIR/.$d_old.old" "$INSTALL_DIR/$d_old"
+      done
+      die "не вдалося замінити $INSTALL_DIR/$d — виконано відкат до попереднього стану"
+    fi
+    MOVED_IN="$MOVED_IN $d"
+  done
+  # Фаза 3: успіх — прибираємо .old-бек-апи.
+  # shellcheck disable=SC2086
+  for d_old in $BACKED_UP; do
+    rm -rf "$INSTALL_DIR/.$d_old.old"
+  done
+fi
+
 # --- 3/10. Дефолтна модель (вибір користувача) -----------------------------------------
-# Запис у $INSTALL_DIR/agent-stack.conf (KEY=VALUE, source-ить лончери pic/pid).
-# Файл лежить у КОРЕНІ INSTALL_DIR, тож оновлення (rm лише lib/catalog/agents)
-# його не чіпає, а uninstall видаляє разом з INSTALL_DIR.
+# Запис у $INSTALL_DIR/agent-stack.conf (KEY=VALUE; лончери pic/pid читають
+# його ЯК ДАНІ через sed — див. lib/launcher.sh). Файл лежить у КОРЕНІ
+# INSTALL_DIR, тож оновлення (staging lib/catalog/agents) його не чіпає,
+# а uninstall видаляє разом з INSTALL_DIR.
 step "3/10" "Дефолтна модель..."
 DEFAULT_MODEL_CONF="$INSTALL_DIR/agent-stack.conf"
 

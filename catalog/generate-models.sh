@@ -3,7 +3,7 @@
 # catalog/generate-models.sh — генерує catalog/models.conf з upstream-списку
 # моделей Splash (https://github.com/incoai/splash).
 #
-# Викликається install.sh (крок 2/9) під час встановлення/оновлення;
+# Викликається install.sh (крок 2/10) під час встановлення/оновлення;
 # можна запускати й вручну (напр. щоб переглянути майбутні зміни).
 #
 # Логіка:

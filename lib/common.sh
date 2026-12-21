@@ -43,6 +43,18 @@ warn() {
   printf '⚠️  %s\n' "$1" >&2
 }
 
+# --- Stack forensic log --------------------------------------------------------
+# stack_log <message>
+# Доповнює ${TMPDIR}/splash-stack.log рядком з UTC-міткою — журнал РІШЕНЬ
+# життєвого циклу splash: запуски лончерами, вердикти таймера/gc (kept/abort/
+# no-marker), SIGTERM і veto-відмови stop_splash. Вивід таймерів іде у
+# /dev/null, тож цей файл — єдиний спосіб після факту відповісти «хто, коли
+# і чому зупинив сервер». Best-effort: збій логування ніколи не ламає потік.
+stack_log() {
+  local log="${SPLASH_STACK_LOG:-${TMPDIR:-/tmp}/splash-stack.log}"
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >>"$log" 2>/dev/null || true
+}
+
 # --- HTTP --------------------------------------------------------------------
 # Single curl wrapper: one place to mock in tests.
 # Usage: http_get <url> <timeout_sec>
@@ -63,13 +75,25 @@ http_get() {
 # Valid pairs accumulate into a temp file created in the SAME directory as
 # dst; the temp file is chmod 600 BEFORE mv (chmod-before-mv), so dst never
 # exists with open permissions. Missing src file → die.
+#
+# Optional allowlist: AGENT_ENV_ALLOW=KEY1,KEY2 (comma-separated, whitespace
+# tolerant). When set, ONLY the listed keys pass (deny-list still applies
+# first — system vars are never allowed even if listed).
+#
+# Transparency: after a successful parse, an info line names the INJECTED KEY
+# NAMES only (never values) — what the .env actually contributed to the
+# container environment.
 parse_env_file() {
   local src="$1" dst="$2"
   local dst_dir tmp line key val lineno=0
+  local allow_csv injected_keys=""
 
   if [ ! -f "$src" ]; then
     die "Не знайдено файл .env: $src"
   fi
+
+  # Normalize the allowlist: strip ALL whitespace ("KEY1, KEY2" == "KEY1,KEY2").
+  allow_csv="$(printf '%s' "${AGENT_ENV_ALLOW:-}" | tr -d '[:space:]')"
 
   dst_dir="$(dirname "$dst")"
   mkdir -p "$dst_dir"
@@ -117,6 +141,17 @@ parse_env_file() {
         ;;
     esac
 
+    # Optional allowlist (AGENT_ENV_ALLOW): if set, only listed keys pass.
+    if [ -n "$allow_csv" ]; then
+      case ",$allow_csv," in
+        *",$key,"*) ;;
+        *)
+          warn "Файл $src, рядок $lineno: $key не в AGENT_ENV_ALLOW — пропущено"
+          continue
+          ;;
+      esac
+    fi
+
     # Value: printable characters only (no newline possible here — line read)
     case "$val" in
       *[![:print:]]*)
@@ -127,6 +162,7 @@ parse_env_file() {
     esac
 
     printf '%s=%s\n' "$key" "$val" >> "$tmp"
+    injected_keys="${injected_keys:+$injected_keys, }$key"
   done < "$src"
 
   # chmod BEFORE mv: dst never exists with open permissions.
@@ -138,6 +174,13 @@ parse_env_file() {
   if ! mv "$tmp" "$dst"; then
     rm -f "$tmp"
     return 1
+  fi
+
+  # Transparency: KEY NAMES only — never values (values may be secret).
+  if [ -n "$injected_keys" ]; then
+    info ".env: ін'єктовано KEY: $injected_keys"
+  else
+    info ".env: жодного KEY не ін'єктовано (усі відкинуто/відфільтровано)"
   fi
 }
 

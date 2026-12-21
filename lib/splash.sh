@@ -109,20 +109,59 @@ splash_start() {
   flags="$(catalog_get "$slug" 4)"
   start_ts="$(ts_now)"
 
+  # Відривний запуск — сервер має пережити І вихід лончера, І закриття
+  # термінала (інцидент 2026-12: закриття термінала Android Studio послало
+  # TERM/INT на процес-групу, а splash, форкнутий з pic.sh без setpgid,
+  # помер разом із нею — разом з моделлю для інших сесій). Два шари захисту:
+  #   1. Нова сесія через perl POSIX::setsid() — групові/сесійні сигнали
+  #      БУДЬ-ЯКОГО термінала (включно з IDE, що шлють TERM/INT при закритті)
+  #      більше не дістають splash; зупинити його можуть лише цільовий
+  #      SIGTERM за pid (stop_splash) та idle-таймер. macOS постачає
+  #      /usr/bin/perl; без perl — фолбек на шар 2.
+  #   2. trap '' HUP INT QUIT TSTP у субшелі — SIG_IGN успадковується крізь
+  #      exec, тож навіть без setsid Ctrl-C/терміальні сигнали не вбивають
+  #      сервер. SIGTERM лишається дефолтним — це сигнал graceful-зупинки
+  #      stop_splash (його ігнорувати ЗАБОРОНЕНО).
   # $flags is INTENTIONALLY unquoted: it is a list of extra `splash serve`
   # arguments from the catalog and must be word-split into separate args.
+  local detached=0
+  if command -v perl >/dev/null 2>&1; then
+    detached=1
+  fi
   # shellcheck disable=SC2086
-  nohup splash serve --model "$model" --port "$port" $flags >>"$SPLASH_LOG" 2>&1 &
+  (
+    trap '' HUP INT QUIT TSTP
+    if [ "$detached" -eq 1 ]; then
+      exec perl -e 'use POSIX; POSIX::setsid() or exit 1; exec @ARGV or exit 127;' \
+        splash serve --model "$model" --port "$port" $flags
+    fi
+    exec splash serve --model "$model" --port "$port" $flags
+  ) >>"$SPLASH_LOG" 2>&1 &
   pid=$!
 
   info "Запускаю splash ($slug) на порту $port, лог: $SPLASH_LOG"
+  stack_log "splash_start slug=$slug port=$port pid=$pid model=$model setsid=$detached"
 
   if ! wait_ready "$port" "$pid" "$SPLASH_READY_TIMEOUT"; then
-    warn "splash ($slug) не став готовим за ${SPLASH_READY_TIMEOUT}s — сервер, можливо, ще завантажує модель"
-    # Best-effort ownership marker so timers/gc can clean it up once idle.
-    marker_write "$port" "$pid" "$start_ts" "$model" \
-      || warn "не вдалося записати маркер власності для процесу, що завантажується"
-    die "splash ($slug) може ще завантажуватися; після простою його автоматично прибере \`pic gc\` або idle-таймер; перевірте через \`pic gc\` (лог: $SPLASH_LOG)"
+    # Три різні форми невдачі — розрізняємо їх, щоб не писати маркер з мертвим pid:
+    # (a) процес ЖИВий, але не готовий — повільне завантаження: історична
+    #     поведінка (best-effort маркер + die; таймер/gc прибере за простою);
+    # (b) процес ПОМЕР, але порт обслуговує сервер — раса лончерів: вважати
+    #     зовнішнім, маркер НЕ писати, rc 0;
+    # (c) процес ПОМЕР і ніхто не слухає — краш: warn + rc 1 (без маркера).
+    if kill -0 "$pid" 2>/dev/null; then
+      warn "splash ($slug) не став готовим за ${SPLASH_READY_TIMEOUT}s — сервер, можливо, ще завантажує модель"
+      # Best-effort ownership marker so timers/gc can clean it up once idle.
+      marker_write "$port" "$pid" "$start_ts" "$model" \
+        || warn "не вдалося записати маркер власності для процесу, що завантажується"
+      die "splash ($slug) може ще завантажуватися; після простою його автоматично прибере \`pic gc\` або idle-таймер; перевірте через \`pic gc\` (лог: $SPLASH_LOG)"
+    fi
+    if splash_is_serving "$port"; then
+      warn "наш splash-процес ($slug) помер, але порт $port обслуговує інший сервер (раса лончерів) — вважимо зовнішнім; маркер не пишемо"
+      return 0
+    fi
+    warn "splash ($slug) помер під час завантаження — див. лог: $SPLASH_LOG"
+    return 1
   fi
 
   # Our child may have died after /ready answered (e.g. another launcher's
@@ -205,13 +244,19 @@ splash_pid_of() {
 # before calling stop_splash. The session check lives in lib/lifecycle.sh,
 # not here (splash.sh must not depend on lifecycle.sh).
 
-# stop_splash <slug>
+# stop_splash <slug> [pre_kill_fn]
 # Gracefully stops OUR splash instance via the ownership marker.
 # No marker → external server, no-op (rc 0). Dead pid → marker cleaned (rc 0).
 # PID reuse detected → refuse to kill (rc 1). Success → SIGTERM + marker
 # removed (rc 0).
+#
+# pre_kill_fn (optional): name of a function, called as "$pre_kill_fn" "$slug"
+# after ALL guards passed, immediately before SIGTERM. Non-zero rc VETOES the
+# stop (rc 1, marker preserved, server untouched). lib/lifecycle.sh passes its
+# session gate here — a last-moment live-session re-check (TOCTOU mitigation);
+# splash.sh itself knows nothing about sessions and must not source lifecycle.
 stop_splash() {
-  local slug="$1" port pid start_ts model lstart lstart_epoch waited
+  local slug="$1" pre_kill="${2:-}" port pid start_ts model lstart lstart_epoch waited
 
   port="$(catalog_get "$slug" 3)" || die "Модель '$slug' не знайдена у каталозі"
   # Batch marker read: ONE container launch for all fields instead of 3.
@@ -222,12 +267,14 @@ stop_splash() {
   model="$(printf '%s\n' "$marker_all" | sed -n 's/^model=//p' | head -n 1)"
 
   if [ -z "$pid" ]; then
+    stack_log "stop_splash slug=$slug port=$port: no marker — external server, no-op"
     info "маркера немає — сервер зовнішній (ручно запущений), не зупиняємо"
     return 0
   fi
 
   case "$pid" in
     ''|*[!0-9]*)
+      stack_log "stop_splash slug=$slug port=$port: invalid pid '$pid' — marker removed, refused"
       warn "маркер для порту $port містить некоректний pid '$pid', маркер прибрано"
       marker_remove "$port"
       return 1
@@ -236,6 +283,7 @@ stop_splash() {
 
   if ! kill -0 "$pid" 2>/dev/null; then
     marker_remove "$port"
+    stack_log "stop_splash slug=$slug port=$port pid=$pid: process already dead — marker cleaned"
     info "процес уже завершився, маркер прибрано"
     return 0
   fi
@@ -256,14 +304,29 @@ stop_splash() {
   if [ -z "$lstart_epoch" ] || [ -z "$start_ts" ] \
     || [ $((lstart_epoch - start_ts)) -lt -2 ] \
     || [ $((lstart_epoch - start_ts)) -gt 10 ]; then
+    stack_log "stop_splash slug=$slug port=$port pid=$pid: PID-reuse guard mismatch — refused, marker kept"
     warn "процес $pid було перезапущено — час запуску не збігається; маркер НЕ видаляємо, сервер не чіпаємо"
     return 1
   fi
 
+  # Veto-гейт (F4): остання перевірка сесій безпосередньо перед SIGTERM.
+  # pre_kill_fn з lib/lifecycle.sh перераховує живі сесії в останній момент;
+  # ненульовий rc (сесії є або docker недоступний) — відмова. Це стискає
+  # TOCTOU-вікно між рахунком сесій і вбивством до затримки самого kill і
+  # робить напрямок «docker підвис у критичну мить» безпечним (вектор:
+  # краще лишити сервер, ніж убити під живою сесією).
+  if [ -n "$pre_kill" ] && ! "$pre_kill" "$slug"; then
+    stack_log "stop_splash slug=$slug port=$port pid=$pid: vetoed by ${pre_kill} — stop refused, marker kept"
+    warn "фінальна перевірка сесій заборонила зупинку — сервер збережено (маркер не прибрано)"
+    return 1
+  fi
+
   if ! kill -TERM "$pid" 2>/dev/null; then
+    stack_log "stop_splash slug=$slug port=$port pid=$pid: SIGTERM send failed"
     warn "не вдалося надіслати SIGTERM процесу pid=$pid"
     return 1
   fi
+  stack_log "stop_splash slug=$slug port=$port pid=$pid model=$model: SIGTERM sent (graceful drain)"
   info "splash зупинено (SIGTERM, graceful drain): $model на порту $port"
 
   # Bounded wait for graceful exit: up to 30s, 1s poll on kill -0.
@@ -277,6 +340,11 @@ stop_splash() {
     waited=$((waited + 1))
   done
 
+  if kill -0 "$pid" 2>/dev/null; then
+    stack_log "stop_splash slug=$slug port=$port pid=$pid: not exited in 30s — marker removed, process may be draining"
+  else
+    stack_log "stop_splash slug=$slug port=$port pid=$pid: process exited — marker removed"
+  fi
   marker_remove "$port"
   return 0
 }

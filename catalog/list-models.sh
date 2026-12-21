@@ -2,12 +2,21 @@
 # ==========================================
 # Виводить список моделей, які підтримує Splash (https://github.com/incoai/splash)
 # Джерело: README репозиторію, секція "## Models" (таблиця Model | GGUF | MLX)
+#
+# Ланцюжок джерел: свіжий кеш (24 год) → мережа → старий кеш →
+# vendor-снапшот splash-models-snapshot.tsv (комітиться у репо; TSV без
+# парсингу — стійкий до зміни формату таблиці upstream).
 # ==========================================
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RAW_URL="https://raw.githubusercontent.com/incoai/splash/main/README.md"
 CACHE_FILE="${TMPDIR:-/tmp}/splash-models-cache.txt"
 CACHE_TTL_SEC=86400  # 24 години
+# Vendor-снапшот upstream-списку (комітиться у репо): готовий TSV
+# (назва<TAB>GGUF<TAB>MLX) БЕЗ awk-парсингу — стійкий до зміни формату таблиці
+# upstream і до повної відсутності мережі/кешу. Останній фолбек ланцюжка.
+SNAPSHOT_FILE="$SCRIPT_DIR/splash-models-snapshot.tsv"
 
 FORMAT="table"   # table | ids | tsv | json
 FORCE=0
@@ -46,32 +55,6 @@ file_mtime() {
   stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
 }
 
-# --- Отримання README (спочатку валідний кеш, потім мережа, потім старий кеш) ---
-readme=""
-if [ "$FORCE" -eq 0 ] && [ -f "$CACHE_FILE" ]; then
-  age=$(( $(date +%s) - $(file_mtime "$CACHE_FILE") ))
-  if [ "$age" -lt "$CACHE_TTL_SEC" ]; then
-    readme=$(cat "$CACHE_FILE")
-  fi
-fi
-
-if [ -z "$readme" ]; then
-  fetched=$(curl -fsSL --max-time 15 "$RAW_URL" 2>/dev/null || true)
-  if [ -n "$fetched" ]; then
-    readme="$fetched"
-    printf '%s\n' "$readme" > "$CACHE_FILE" || true
-  elif [ -f "$CACHE_FILE" ]; then
-    readme=$(cat "$CACHE_FILE")
-    echo "⚠️ Мережа недоступна — використовую застарілий кеш ($CACHE_FILE)" >&2
-  fi
-fi
-
-if [ -z "$readme" ]; then
-  echo "❌ Не вдалося отримати README зі Splash і кеш відсутній." >&2
-  echo "   Перевір інтернет і запусти: $(basename "$0") --refresh" >&2
-  exit 1
-fi
-
 # --- Парсинг таблиці моделей з секції "## Models" ---
 # Рядок таблиці має вигляд: | Name | [`OWNER/REPO:VARIANT`](url) | [`OWNER/REPO`](url) |
 parse_table() {
@@ -100,12 +83,58 @@ parse_table() {
   '
 }
 
-MODELS=$(parse_table)
+# --- Vendor-снапшот (останній фолбек ланцюжка) ---
+# use_snapshot — встановлює MODELS з закоміченого TSV (назва\tGGUF\tMLX) БЕЗ
+# парсингу: стійкий до зміни формату таблиці upstream та до відсутності
+# мережі/кешу. rc 1, якщо снапшот відсутній або порожній.
+use_snapshot() {
+  local snap
+  [ -f "$SNAPSHOT_FILE" ] || return 1
+  snap="$(grep -v '^[[:space:]]*$' "$SNAPSHOT_FILE" || true)"
+  [ -n "$snap" ] || return 1
+  echo "⚠️ Мережа/кеш недоступні або формат таблиці upstream змінено — використовую vendor-снапшот: $SNAPSHOT_FILE" >&2
+  MODELS="$snap"
+  return 0
+}
 
+# --- Отримання README (спочатку валідний кеш, потім мережа, потім старий кеш) ---
+readme=""
+if [ "$FORCE" -eq 0 ] && [ -f "$CACHE_FILE" ]; then
+  age=$(( $(date +%s) - $(file_mtime "$CACHE_FILE") ))
+  if [ "$age" -lt "$CACHE_TTL_SEC" ]; then
+    readme=$(cat "$CACHE_FILE")
+  fi
+fi
+
+if [ -z "$readme" ]; then
+  fetched=$(curl -fsSL --max-time 15 "$RAW_URL" 2>/dev/null || true)
+  if [ -n "$fetched" ]; then
+    readme="$fetched"
+    printf '%s\n' "$readme" > "$CACHE_FILE" || true
+  elif [ -f "$CACHE_FILE" ]; then
+    readme=$(cat "$CACHE_FILE")
+    echo "⚠️ Мережа недоступна — використовую застарілий кеш ($CACHE_FILE)" >&2
+  fi
+fi
+
+# --- Джерело даних: розпарсений README або vendor-снапшот ---
+# Ланцюжок: свіжий кеш → мережа → старий кеш → снапшот (TSV без парсингу).
+MODELS=""
+if [ -n "$readme" ]; then
+  MODELS="$(parse_table)"
+fi
 if [ -z "$MODELS" ]; then
-  echo "❌ Не вдалося розпарсити таблицю моделей — структура README Splash могла змінитися." >&2
-  echo "   Очікувалась секція '## Models' з таблицею | Model | GGUF example | MLX example |" >&2
-  exit 1
+  if ! use_snapshot; then
+    if [ -n "$readme" ]; then
+      echo "❌ Не вдалося розпарсити таблицю моделей — структура README Splash могла змінитися." >&2
+      echo "   Очікувалась секція '## Models' з таблицею | Model | GGUF example | MLX example |" >&2
+    else
+      echo "❌ Не вдалося отримати README зі Splash, кеш відсутній." >&2
+      echo "   Перевір інтернет і запусти: $(basename "$0") --refresh" >&2
+    fi
+    echo "   Vendor-снапшот недоступний: $SNAPSHOT_FILE" >&2
+    exit 1
+  fi
 fi
 
 # --- Виведення у вибраному форматі ---

@@ -11,6 +11,14 @@
 
 set -euo pipefail
 
+# F2: лончер переживає Ctrl-C/закриття термінала достатньо, щоб поставити
+# idle-таймер. docker run сам отримує груповий SIGINT і пересилає його в
+# контейнер (агент завершується штатно), а його код виходу зберігається у
+# `|| rc=$?`. Трап лише врятує bash від default-смерті ДО spawn_idle_timer —
+# інакше відривний сервер лишився б сиротою без таймера.
+foreground_signal=0
+trap 'foreground_signal=1' INT HUP
+
 # --- Usage --------------------------------------------------------------------
 usage() {
   cat <<'EOF'
@@ -39,6 +47,11 @@ usage() {
   PID_DEFAULT_MODEL  модель за замовчуванням (перевизначає agent-stack.conf)
   PID_IMAGE          образ контейнера (за замовчуванням: pi-agent)
   PI_STATE_IMAGE     образ хелпера для запису конфігу у том (за замовчуванням: alpine)
+  PID_DOOD           1 — монтувати docker.sock у контейнер pi (УВАГА: повний
+                     доступ до Docker-демона = втеча з піску). За замовчуванням
+                     вимкнено; pi-плагін safety-gate все одно питає підтвердження
+  AGENT_ENV_ALLOW    allowlist KEY-ів з .env (кома: KEY1,KEY2); якщо задано —
+                     в контейнер потрапляють ЛИШЕ ці ключі
   AGENT_STACK_HOME   корінь стеку (перевизначає автопошук)
 EOF
 }
@@ -76,6 +89,8 @@ catalog_validate || die "каталог моделей пошкоджено: д�
 . "$stack_root/lib/splash.sh"
 # shellcheck source=../../lib/lifecycle.sh
 . "$stack_root/lib/lifecycle.sh"
+# shellcheck source=../../lib/launcher.sh
+. "$stack_root/lib/launcher.sh"
 # shellcheck source=./pi-models.conf
 . "$stack_root/agents/pi/pi-models.conf"
 
@@ -83,92 +98,15 @@ PI_IMAGE="${PID_IMAGE:-pi-agent}"
 PI_STATE_IMAGE="${PI_STATE_IMAGE:-alpine}"
 PI_STATE_VOL="pi-agent-state"
 
-# --- Stack config (agent-stack.conf) ---------------------------------------------
-# STACK_ROOT-рівневий конфіг (створює install.sh): DEFAULT_MODEL — дефолтна
-# модель, обрана користувачем під час встановлення. Опційний; source безпечний
-# (власний файл стеку у INSTALL_DIR). Env PID_DEFAULT_MODEL лишається вищим за
-# пріоритетом — тому читаємо конфіг ЛИШЕ якщо env не задано.
-STACK_CONF="$stack_root/agent-stack.conf"
-conf_default_model=""
-if [ -z "${PID_DEFAULT_MODEL:-}" ] && [ -f "$STACK_CONF" ]; then
-  # shellcheck source=/dev/null
-  . "$STACK_CONF"
-  conf_default_model="${DEFAULT_MODEL:-}"
-fi
-
-# --- CLI parsing ----------------------------------------------------------------
-# slug_explicit: модель закріплена явно (--model [slug] або PID_DEFAULT_MODEL) —
-# у цьому разі жодних фолбеків; відсутній slug = помилка. DEFAULT_MODEL з
-# agent-stack.conf — НЕ explicit: якщо slug зник з каталогу, діє фолбек на
-# першу доступну модель (каталог генерується з upstream і може змінитися).
-slug_explicit=0
-if [ -n "${PID_DEFAULT_MODEL:-}" ]; then
-  slug="$PID_DEFAULT_MODEL"
-  slug_explicit=1
-elif [ -n "$conf_default_model" ]; then
-  slug="$conf_default_model"
-else
-  slug="qwen4"
-fi
-
-if [ $# -gt 0 ]; then
-  case "$1" in
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    gc)
-      shift
-      splash_gc
-      exit $?
-      ;;
-    --model)
-      # --model <slug> — пряме значення (наступний аргумент не починається
-      # з '-'); --model без значення (кінець аргументів або далі прапорець) —
-      # інтрактивний вибір моделі зі списку каталогу.
-      if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then
-        slug="$2"
-        slug_explicit=1
-        shift 2
-      else
-        shift
-        if picked="$(model_picker)"; then
-          slug="$picked"
-          slug_explicit=1
-        else
-          die "модель не вибрано"
-        fi
-      fi
-      ;;
-  esac
-fi
-# bash 3.2 + set -u: "$@" with zero args is an unbound-variable error.
-if [ $# -gt 0 ]; then
-  pi_args=("$@")
-else
-  pi_args=()
-fi
-
-# Fresh installs: каталог генерується з upstream, тож дефолтного slug 'qwen4'
-# може не бути (похідний slug — напр. qwen4-35b-a3b). Фолбек на перший запис
-# каталогу, ЛИШЕ якщо модель не закріплена явно (--model / PID_DEFAULT_MODEL).
-if [ "$slug_explicit" -eq 0 ] && ! catalog_get "$slug" 3 >/dev/null 2>&1; then
-  first_slug="$(catalog_slugs | head -n1)"
-  if [ -n "$first_slug" ] && [ "$first_slug" != "$slug" ]; then
-    warn "дефолтна модель '$slug' відсутня в каталозі — беремо першу доступну: $first_slug"
-    slug="$first_slug"
-  fi
-fi
-
-# Validate slug against the catalog (die with the list of known slugs).
-if ! model_id="$(catalog_get "$slug" 2)"; then
-  die "Модель '$slug' не знайдена у каталозі. Доступні: $(catalog_slugs | tr '\n' ' ')"
-fi
-port="$(catalog_get "$slug" 3)"
-# flags are consumed internally by splash.sh (splash serve); kept here so the
-# launcher reads the full catalog record in one place.
-# shellcheck disable=SC2034
-flags="$(catalog_get "$slug" 4)"
+# --- CLI parsing + slug resolution (shared lib/launcher.sh) ----------------------
+# agent-stack.conf читається ЯК ДАНІ (sed, не source); priority: --model <slug>
+# > PID_DEFAULT_MODEL > DEFAULT_MODEL з agent-stack.conf > qwen4 > перший запис
+# каталогу (фолбек — лише для неявних slug). Деталі — в описі launcher_init
+# (lib/launcher.sh). flags каталогу споживає splash.sh — тут не потрібні.
+launcher_init usage "${PID_DEFAULT_MODEL:-}" "$stack_root" "$@"
+slug="$LAUNCHER_SLUG"
+model_id="$LAUNCHER_MODEL_ID"
+port="$LAUNCHER_PORT"
 
 # --- Pi tuning for this slug -----------------------------------------------------
 tuning_ctx="$(pi_tuning_get "$slug" 1)" \
@@ -213,6 +151,16 @@ fi
 
 # --- Ensure splash is up for this model ------------------------------------------
 ensure_splash "$slug"
+
+# --- Race guard: живі сесії ІНШИХ моделей у спільному томі --------------------------
+# pi читає settings.json/models.json на старті сесії, а pid ПЕРЕЗАПИСУЄ їх при
+# кожному запуску. Якщо в томі pi-agent-state лишаються живі сесії інших моделей —
+# їхні подальші запити підуть до НАШОЇ моделі (last-writer-wins). Попереджаємо;
+# повна ізоляція (per-session bind-mount конфігів) — задокументоване обмеження.
+other_n="$(other_model_sessions "$slug")"
+if [ "$other_n" -gt 0 ]; then
+  warn "у томі pi-agent-state живі сесії інших моделей ($other_n) — pid перезапише settings.json/models.json під цей запуск; після їх завершення наступні запити цих сесій підуть до вашої моделі (last-writer-wins)"
+fi
 
 # --- Write pi config INTO THE VOLUME (host stays clean) --------------------------
 # JSON-escape model ids / names: ids contain ':' and '/', so only quotes and
@@ -266,20 +214,26 @@ rm -f "$tmp_settings" "$tmp_models"
 tmp_settings=""
 tmp_models=""
 
-# --- Optional DooD (graceful degradation, mirrors the reference) ------------------
-DOCKER_SOCK="/var/run/docker.sock"
+# --- DooD (docker.sock) — OPT-IN через PID_DOOD=1 -----------------------------------
+# Дефолт ВИМКНЕНО: сокет = повний доступ до Docker-демона (root на хості) =
+# втеча з піску; safety-модель стеку тримається на підтвердженнях, які сокет
+# обходить. Увімкнуйте свідомо, коли pi справді потрібен Docker-in-Pi.
 DOCKER_EXTRA=()
-if [ -S "$DOCKER_SOCK" ]; then
-  DOCKER_EXTRA=(-v "$DOCKER_SOCK:$DOCKER_SOCK")
-  # Socket group GID: GNU stat first, BSD (macOS) stat as fallback.
-  DOCKER_GID="$(stat -c %g "$DOCKER_SOCK" 2>/dev/null \
-    || stat -f %g "$DOCKER_SOCK" 2>/dev/null || true)"
-  case "$DOCKER_GID" in
-    ''|*[!0-9]*) ;;
-    *) DOCKER_EXTRA=(--group-add "$DOCKER_GID" "${DOCKER_EXTRA[@]}") ;;
-  esac
-else
-  warn "docker.sock недоступно — контейнер без доступу до демона"
+if [ "${PID_DOOD:-0}" = "1" ]; then
+  DOCKER_SOCK="/var/run/docker.sock"
+  if [ -S "$DOCKER_SOCK" ]; then
+    warn "PID_DOOD=1: docker.sock монтується у контейнер pi — повний доступ до Docker-демона (втеча з піску); використовуйте лише у довіреному оточенні"
+    DOCKER_EXTRA=(-v "$DOCKER_SOCK:$DOCKER_SOCK")
+    # Socket group GID: GNU stat first, BSD (macOS) stat as fallback.
+    DOCKER_GID="$(stat -c %g "$DOCKER_SOCK" 2>/dev/null \
+      || stat -f %g "$DOCKER_SOCK" 2>/dev/null || true)"
+    case "$DOCKER_GID" in
+      ''|*[!0-9]*) ;;
+      *) DOCKER_EXTRA=(--group-add "$DOCKER_GID" "${DOCKER_EXTRA[@]}") ;;
+    esac
+  else
+    warn "PID_DOOD=1, але docker.sock недоступно — контейнер без доступу до демона"
+  fi
 fi
 
 # --- Run the agent container ------------------------------------------------------
@@ -295,10 +249,18 @@ docker run -it --rm --net=host \
   --label "agent-project=$(basename "$PWD")" \
   $ENV_FLAG \
   ${DOCKER_EXTRA[@]+"${DOCKER_EXTRA[@]}"} \
-  "$PI_IMAGE" ${pi_args[@]+"${pi_args[@]}"} || rc=$?
+  "$PI_IMAGE" ${LAUNCHER_ARGS[@]+"${LAUNCHER_ARGS[@]}"} || rc=$?
+
+# Якщо сигнал надійшов, а docker run повернув 0 (крайній випадок: трап
+# затертий $?), виходимо 130 — перервана сесія не має завершуватись «успіхом».
+if [ "$foreground_signal" -eq 1 ] && [ "$rc" -eq 0 ]; then
+  rc=130
+fi
 
 # --- Post-run: schedule the grace-period idle check ------------------------------
 # Runs only after the container exited; may stop splash if no sessions remain.
+# The timer is fully detached (HUP-ignored, disowned): it survives this
+# launcher's exit AND terminal close — the owner terminal need NOT stay open.
 spawn_idle_timer "$slug"
 
 exit "$rc"

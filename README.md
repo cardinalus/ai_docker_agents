@@ -14,7 +14,8 @@ ensure_splash <slug>                        (lib/splash.sh)
   │    ├─ так, інша модель       → помилка (не втручаємось у чужий сервер)
   │    └─ ні ↓
   ▼
-splash serve --model <id> --port <port>     (nohup; лог → ${TMPDIR}/splash-serve.log)
+splash serve --model <id> --port <port>     (detached-сесія: perl setsid +
+  │                                         trap INT/HUP/QUIT/TSTP; лог → ${TMPDIR}/splash-serve.log)
   │  wait_ready: /health + /ready, опитування кожні 5 с (≤ SPLASH_READY_TIMEOUT=600 с)
   ▼
 маркер власності splash-<port>.owner → том agent-shared
@@ -42,8 +43,10 @@ SIGTERM splash (graceful drain) + видалення маркера
 
 - **Мітки = база даних сесій.** Кожен контейнер несе `agent-session=true`, `agent-model=<slug>`, `agent-project=<name>`. Жодного реєстру на хості: контейнер помер (`--rm`) — запис зник сам. Self-healing: будь-яка перевірка запитує Docker у момент рішення.
 - **Маркери власності.** Splash, піднятий стеком, пише `splash-<port>.owner` (pid/start_ts/port/model) у томі `agent-shared`. Гасимо SIGTERM лише те, що підняли самі; ручний `splash serve` (без маркера) — ніколи.
-- **Stateless таймер.** Detached-субшел без файлів і демонів. Рішення приймається ПРИ СПРАЦЮВАННІ: якщо за 180 с почалась нова сесія — вимкнення автоматично скасовується. Кілька таймерів для одного slug безпечно (кожен перепровіряє стан, перший зупиняє, решта бачать «немає маркера» і no-op).
+- **Stateless таймер.** Detached-субшел без файлів і демонів. Рішення приймається ПРИ СПРАЦЮВАННІ: якщо за 180 с почалась нова сесія — вимкнення автоматично скасовується. Кілька таймерів для одного slug безпечно (кожен перепровіряє стан, перший зупиняє, решта бачать «немає маркера» і no-op). Таймер повністю незалежний від термінала (ігнорує SIGHUP + `disown`) — **термінал-хазяїн сервера тримати не потрібно**.
+- **Відривний сервер.** splash запускається в окремій сесії/процес-групі (perl `POSIX::setsid`) з проігнорованими `INT/QUIT/TSTP/HUP` (SIG_IGN успадковується крізь exec) — Ctrl-C і навіть закриття термінала в IDE, який посилає TERM/INT на процес-групу (JetBrains/Android Studio; Terminal.app шле лише SIGHUP), не вбиває сервер. SIGTERM лишається дефолтним — це сигнал graceful-зупинки `stop_splash`. Без perl — фолбек: лише trapaми (TERM на групу все ще небезпечний; рідкісний випадок).
 - **PID-reuse guard.** Перед SIGTERM `stop_splash` порівнює час старту процесу (`ps -o lstart`) із `start_ts` із маркера: якщо pid перезапускався — не вбиваємо (захист від reuse).
+- **Veto-гейт + форензік-лог.** Безпосередньо перед SIGTERM `stop_splash` перераховує живі сесії (гейт від lifecycle): сесії є або Docker недоступний → зупинка ВІДХИЛЯЄТЬСЯ (fail-safe). Усі рішення (запуски, вердикти таймера/gc, SIGTERM, veto) дописуються в `${TMPDIR}/splash-stack.log` — після факту видно «хто, коли і чому зупинив сервер».
 - **Graceful SIGTERM.** Splash отримує SIGTERM і робить drain; жодного SIGKILL зі сторони стеку.
 
 ## Слід на хості
@@ -56,7 +59,7 @@ SIGTERM splash (graceful drain) + видалення маркера
 | Хост | `~/.local/share/claude-agent-stack/` | копія `lib/`, `catalog/`, `agents/`, `.env.example` |
 | Хост | один запис PATH у `~/.zshrc` | маркер `# agent-stack PATH` + рядок export |
 | Хост (опційно) | `.env` | у каталозі проєкту (`$PWD/.env`, має пріоритет) або в корені стеку |
-| Хост (часові файли) | `${TMPDIR}/splash-serve.log`, `${TMPDIR}/splash-models-cache.txt` | лог splash; кеш `list-models.sh` |
+| Хост (часові файли) | `${TMPDIR}/splash-serve.log`, `${TMPDIR}/splash-models-cache.txt`, `${TMPDIR}/splash-stack.log` | лог splash; кеш `list-models.sh`; форензік-лог рішень зупинок стеку |
 | Docker (диск VM) | образи `claude-agent`, `pi-agent` | будуються install.sh |
 | Docker (диск VM) | томи `claude-agent-state`, `pi-agent-state`, `agent-shared` | живуть у диску Docker VM, невидимі для хост-ФС |
 | Ефемерне | idle-таймери | detached-субшели; зникають після перевірки |
@@ -103,10 +106,10 @@ docker run --rm -v claude-agent-state:/data alpine sh   # далі: ls /data, ta
 Що робить install.sh (10 кроків):
 
 1. Перевіряє Docker (за потреби стартує OrbStack/Docker Desktop, чекає до `INSTALL_DOCKER_TIMEOUT_SEC` с, деф. 60 — корисно для CI / швидкого фолбеку без Docker; без Docker — лише `--skip-image-build`).
-2. Копіює `lib/`, `catalog/`, `agents/` у `~/.local/share/claude-agent-stack/`.
+2. Копіює `lib/`, `catalog/`, `agents/` у `~/.local/share/claude-agent-stack/` **через staging**: спочатку копіює у temp-каталог (та сама ФС), там генерує і валідує `models.conf`, і лише потім атомарно замінює каталоги з бек-апом `.<name>.old` і rollback'ом у разі збою — стан «встановлено наполовину» неможливий.
 3. Питає дефолтну модель (інтерактивний вибір зі списку каталогу; або `--default-model <slug>`; без TTY — зберігає наявну з `agent-stack.conf` або бере першу з каталогу) і записує її у `~/.local/share/claude-agent-stack/agent-stack.conf` (`DEFAULT_MODEL=<slug>`).
 4. Створює томи (`agent-shared` + залежно від `--agent`).
-5. Будує образи `claude-agent` / `pi-agent` (ARG `NPM_CACHE_BUST`; пропускається з `--skip-image-build`). Обидва Dockerfile приймають `--build-arg`-піни для відтворюваних збірок: `NODE_IMAGE`, `CLAUDE_CODE_VERSION` / `PI_VERSION`, `UV_IMAGE`, `DOCKER_CLI_IMAGE` (дефолти = latest, поточна поведінка).
+5. Будує образи `claude-agent` / `pi-agent` (передає ЛИШЕ ARG `NPM_CACHE_BUST`; пропускається з `--skip-image-build`). Обидва Dockerfile ТАКОЖ приймають `--build-arg`-піни для відтворюваних збірок — `NODE_IMAGE`, `CLAUDE_CODE_VERSION` / `PI_VERSION`, `UV_IMAGE`, `DOCKER_CLI_IMAGE` (дефолти = latest) — але install.sh їх НЕ передає: піни для ручних `docker build`.
 6. Сіє томи стану: `claude-agent-state` — дефолтними skills (`agents/claude/seed-claude-state.sh`), `pi-agent-state` — плагінами pi (`seed-state.sh`).
 7. Встановлює лончери `~/.local/bin/pic`, `~/.local/bin/pid` (`.bak` старої версії; smoke-тест `--help`).
 8. Налаштовує **Claude Code на хості**: (а) merge-копіює дефолтні skills у `~/.claude/skills/` (однакові імена перезаписуються, власні skills користувача ніколи не видаляються; маніфест `.agent-stack-skills` для surgical-uninstall); (б) statusLine (⚡ tok/s — хост-аналог pi-розширення `speed-meter`): обережний merge у `~/.claude/settings.json` через node (бек-ап `.bak-agent-stack`; ВЛАСНИЙ statusLine користувача ніколи не перезаписується — лише попередження; без node — інструкція вручну).
@@ -119,6 +122,8 @@ docker run --rm -v claude-agent-state:/data alpine sh   # далі: ls /data, ta
 - `ANTHROPIC_AUTH_TOKEN=dummy` працює локально (splash не вимагає справжнього токена);
 - опційні ключі інструментів (напр. `BRAVE_API_KEY` для `web_search` у pi);
 - файл парситься ЯК ДАНІ (по черзі кожен рядок у форматі `KEY=VALUE`), ніколи не source/eval: deny-list (`PATH`, `HOME`, `LD_*`, `DYLD_*` тощо) відкидається, вивід — файл chmod 600, передається docker через `--env-file` (значення не світяться у `ps`);
+- опційний allowlist `AGENT_ENV_ALLOW=KEY1,KEY2` (кома, пробіли ігноруються): якщо задано — у контейнер потрапляють ЛИШЕ перелічені ключі (deny-list лишається вищим за пріоритетом);
+- прозорість: після парсингу лончер друкує info-рядок з іменами ін'єктованих KEY (**ніколи значень**) — що саме `.env` додав у середовище контейнера;
 - значення `ANTHROPIC_*` передаються через тимчасовий `--env-file` (chmod 600), який видаляється після виходу — у `ps` хоста вони не з'являються; значення проєктного `.env` об'єднуються зі змінними лончера, пріоритет — у змінних лончера.
 
 ## Використання
@@ -140,9 +145,9 @@ pid --help
 
 **Дефолтна модель** задається під час встановлення: install.sh показує список моделей каталогу і записує вибір у `~/.local/share/claude-agent-stack/agent-stack.conf` (`DEFAULT_MODEL=<slug>`); або неінтерактивно — `./install.sh --default-model <slug>`. Пріоритет при запуску: `--model <slug>` → `--model` (меню) → `PIC_DEFAULT_MODEL` / `PID_DEFAULT_MODEL` → `DEFAULT_MODEL` з `agent-stack.conf` → `qwen4` → перший запис каталогу.
 
-Змінні середовища лончерів: `PIC_DEFAULT_MODEL` / `PID_DEFAULT_MODEL` (дефолтна модель; перевизначають `agent-stack.conf`), `PIC_IMAGE` (деф. `claude-agent`), `PID_IMAGE` (деф. `pi-agent`), `PI_STATE_IMAGE` (деф. `alpine`), `AGENT_STACK_HOME` (корінь стеку), `IDLE_SHUTDOWN_SEC` (деф. 180), `SPLASH_READY_TIMEOUT` (деф. 600), `SPLASH_FOREIGN_READY_TIMEOUT` (деф. 60 — скільки чекати на зовнішній splash-сервер, що ще завантажує ваги; збільшуйте для великих моделей).
+Змінні середовища лончерів: `PIC_DEFAULT_MODEL` / `PID_DEFAULT_MODEL` (дефолтна модель; перевизначають `agent-stack.conf`), `PIC_IMAGE` (деф. `claude-agent`), `PID_IMAGE` (деф. `pi-agent`), `PI_STATE_IMAGE` (деф. `alpine`), `PID_DOOD` (деф. `0` — docker.sock у контейнер pi НЕ монтується; `1` увімкнути DooD: сокет = повний доступ до Docker-демона = втеча з піску, лончер попереджає), `AGENT_ENV_ALLOW` (allowlist KEY-ів з `.env`: якщо задано — ін'єктується лише перелічені), `AGENT_STACK_HOME` (корінь стеку), `IDLE_SHUTDOWN_SEC` (деф. 180), `SPLASH_READY_TIMEOUT` (деф. 600), `SPLASH_FOREIGN_READY_TIMEOUT` (деф. 60 — скільки чекати на зовнішній splash-сервер, що ще завантажує ваги; збільшуйте для великих моделей).
 
-`pid` під час кожного запуску переписує `settings.json`/`models.json` у томі `pi-agent-state` (конфігурація моделі — у томі, хост лишається чистим).
+`pid` під час кожного запуску переписує `settings.json`/`models.json` у томі `pi-agent-state` (конфігурація моделі — у томі, хост лишається чистим). Якщо в томі лишились живі сесії ІНШИХ моделей, `pid` попереджає перед перезаписом (last-writer-wins: після завершення цих сесій їхні подальші запити підуть до нової моделі).
 
 **Context7 MCP** (актуальна документація бібліотек для `pic`): кожна сесія `pic` автоматично отримує hosted MCP-сервер Context7 (`https://mcp.context7.com/mcp`) через `--mcp-config` з тимчасового файла, який монтується в контейнер лише для читання. Якщо у `.env` задано `CONTEXT7_API_KEY=<ключ>` — запити йдуть з Bearer-заголовком (вищі ліміти); без ключа MCP працює **анонімно** (низькі ліміти). Ключ ніколи не з'являється в аргументах docker і видаляється разом із тимчасовим файлом після завершення сесії. Ключі створюються в [Context7 dashboard](https://context7.com/dashboard).
 
@@ -154,7 +159,10 @@ pid --help
 tail -f "${TMPDIR:-/tmp}/splash-serve.log"
 ```
 
-Список усіх моделей, які взагалі підтримує splash upstream (кеш 24 год):
+Список усіх моделей, які взагалі підтримує splash upstream. Ланцюжок джерел:
+кеш 24 год → мережа → застарілий кеш → **vendor-снапшот**
+`catalog/splash-models-snapshot.tsv` (закомічений TSV без парсингу — стійкий
+до зміни формату таблиці upstream і до повної відсутності мережі):
 
 ```bash
 catalog/list-models.sh                      # таблиця: модель | GGUF ID | MLX ID
@@ -170,9 +178,11 @@ catalog/list-models.sh --refresh            # ігнорувати кеш
 ## Каталог моделей
 
 `catalog/models.conf` — **генерований** файл (у `.gitignore`): install.sh
-будує його з upstream-списку Splash (`catalog/list-models.sh`, кеш 24 год)
-під час кожного встановлення/оновлення через `catalog/generate-models.sh`,
-merge-ючи з попередньою копією:
+будує його з upstream-списку Splash (`catalog/list-models.sh`; ланцюжок
+джерел — кеш 24 год → мережа → застарілий кеш → vendor-снапшот
+`catalog/splash-models-snapshot.tsv`) під час кожного
+встановлення/оновлення через `catalog/generate-models.sh`, merge-ючи з
+попередньою копією:
 
 - записи моделей, які є в upstream, **зберігаються як є** (slug, порт,
   flags, note — включно з ручним curation);
@@ -208,10 +218,10 @@ catalog/generate-models.sh --prev <old.conf> --out <new.conf>   # з merge
 
 ## Життєвий цикл моделі
 
-1. **Grace-період**: `IDLE_SHUTDOWN_SEC=180` (перевизначається з env). Після виходу контейнера `spawn_idle_timer` ставить detached-таймер.
+1. **Grace-період**: `IDLE_SHUTDOWN_SEC=180` (перевизначається з env). Після виходу контейнера `spawn_idle_timer` ставить detached-таймер — він переживає і вихід лончера, і закриття термінала (термінал-хазяїн тримати не потрібно).
 2. **При спрацюванні** таймер питає Docker про живі сесії цієї моделі: `docker ps --filter agent-session=true --filter agent-model=<slug>`. Хоча б один живий контейнер — інстанс іншого проєкту чи іншого агента на тій самій моделі — вимкнення скасовується.
 3. Немає сесій і немає маркера → сервер зовнішній (хтось запустив `splash serve` вручну) → не чіпаємо.
-4. Є маркер → `stop_splash`: `kill -0` (pid живий?), PID-reuse guard (`ps lstart` vs `start_ts`), SIGTERM (splash робить drain), видалення маркера. SIGTERM лише за наявності маркера — тобто лише тому серверу, який підняв стек.
+4. Є маркер → `stop_splash`: `kill -0` (pid живий?), PID-reuse guard (`ps lstart` vs `start_ts`), **veto-гейт (останній перерахунок сесій перед SIGTERM; сесії є або Docker недоступний → відмова)**, SIGTERM (splash робить drain), видалення маркера. SIGTERM лише за наявності маркера — тобто лише тому серверу, який підняв стек. Кожне рішення дописується в `${TMPDIR}/splash-stack.log`.
 5. **Останній рубіж** — власний механізм splash: `--idle-release` (деф. `10m`, див. атрибуцію нижче): без запитів протягом цього часу рушій звільняє пам'ять ваг і prefix-cache, навіть якщо наш маркер втрачено. Ручний варіант — `POST /v1/memory/release`.
 
 ## Обмеження
@@ -221,10 +231,15 @@ catalog/generate-models.sh --prev <old.conf> --out <new.conf>   # з merge
 - **Ручний splash на каталожному порту** ніколи не зупиняється автоматично — свідомо: без маркера не чіпаємо чуже. Зупиняйте вручну: `pkill -f "splash serve.*--port <порт>"`.
 - **Томи не видаляються деінсталером** без `--purge-volumes` (дані сесій зберігаються).
 - Якщо порт каталогу вже обслуговує ІНШУ модель, `pic`/`pid` відмовляються стартувати («не втручаємось у чужий сервер»).
-- **Тайм-аут старту splash**: якщо `wait_ready` не встиг, лончер все одно пише маркер власності — повільно-завантажений сервер автоматично прибере `pic gc` / idle-таймер, щойно стане бездіяльним; стан перевірте: `pic gc`.
+- **Тайм-аут старту splash**: якщо `wait_ready` не встиг, а процес ЖИВИЙ (повільне завантаження) — лончер пише маркер власності, і повільно-завантажений сервер автоматично прибере `pic gc` / idle-таймер, щойно стане бездіяльним; стан перевірте: `pic gc`. Якщо процес ПОМЕР: порт обслуговує інший сервер (раса лончерів) — вважаймо зовнішнім, маркер не пишемо; ніхто не слухає — помилка з покажчиком на лог.
 - **Потрібен TTY**: лончери використовують `docker run -it` — у CI/скриптованому використанні без TTY буде помилка «input device is not a TTY».
-- **Проєктний `.env` ін'єктується цілком**: `.env` у поточному каталозі потрапляє в середовище контейнера повністю — не запускайте агентів у репозиторіях, де `.env` містить продакшн-секрети (агент може прочитати їх через env).
-- **Гонка idle-таймера (вузьке вікно)**: теоретично таймер може спрацювати між підтвердженням готовності сервера та фактичним стартом контейнера агента (затримка pull/старту образу); drain splash переважно це маскує. Якщо все ж почне турбувати — збільшьте `IDLE_SHUTDOWN_SEC`.
+- **Проєктний `.env` ін'єктується цілком** (якщо не задано `AGENT_ENV_ALLOW`): `.env` у поточному каталозі потрапляє в середовище контейнера повністю — не запускайте агентів у репозиторіях, де `.env` містить продакшн-секрети (агент може прочитати їх через env); для захисту використовуйте allowlist `AGENT_ENV_ALLOW` або чистьте `.env` перед сесією.
+- **Гонка idle-таймера (вузьке вікно)**: теоретично таймер може спрацювати між підтвердженням готовності сервера та фактичним стартом контейнера агента (затримка pull/старту образу); veto-гейт (перерахунок сесій безпосередньо перед SIGTERM) звужує це вікно до затримки самого kill, drain splash переважно маскує й решток. Якщо все ж почне турбувати — збільшьте `IDLE_SHUTDOWN_SEC`.
+- **Термінали IDE та закриття термінала**: JetBrains-подібні IDE (Android Studio) при закритті вкладки термінала можуть слати TERM/INT на процес-групу (Terminal.app — лише SIGHUP). Раніше splash наслідок за цим помира разом із сервером інших сесій (інцидент 2026-12); тепер splash відривний (власна сесія + ігнорування INT/QUIT/TSTP/HUP) і переживає будь-яке закриття термінала. Решток: без perl у PATH фолбек лише на trapaми — TERM на групу все ще небезпечний.
+- **Голод ресурсів хоста**: під важким паралельним навантаженням (збірки/gradle + кілька сесій + велика модель на одному Mac) splash може деградувати — повільні або порожні генерації, тайм-аути запитів, підвисання контейнерів. Стек цього не пом'якшує (це рівень splash/ОС): стежте за RAM хоста та VM, не запускайте важкі збірки паралельно з важкими сесіями.
+- **Конфіг pi — last-writer-wins**: `settings.json`/`models.json` у томі `pi-agent-state` спільні для всіх pi-сесій; паралельні сесії РІЗНИХ моделей працюватимуть з конфігом останнього запущеного `pid` (лончер попереджає перед перезаписом). Повна ізоляція (per-session bind-mount конфігів) не реалізована.
+- **macOS-only + CI лише на моках**: скрипти писані під macOS (bash 3.2+, `brew` splash); тести та CI не вживають реального Docker/splash/мережі — усе через `tests/mock_docker.sh`. Реальний end-to-end сценарій перевіряється вручну.
+- **Маркери через helper-контейнер — свідомий дизайн**: запис/читання маркерів власності виконується ефемерним `docker run --rm -v agent-shared:/s alpine` (без постійних контейнерів і host-агентів); ціна — ~1 с на кожну marker-операцію.
 
 ## Розробка
 
@@ -235,13 +250,16 @@ catalog/generate-models.sh --prev <old.conf> --out <new.conf>   # з merge
 ├── install.sh / uninstall.sh
 ├── .env.example
 ├── lib/
-│   ├── common.sh        # константи, .env-парсер, маркери, лончер-хелпери
+│   ├── common.sh        # константи, .env-парсер (deny-list + allowlist), маркери
 │   ├── splash.sh        # ensure_splash / wait_ready / stop_splash (PID-reuse guard)
-│   └── lifecycle.sh     # session_count, timer_check, spawn_idle_timer, splash_gc
+│   ├── launcher.sh      # спільний фронт-енд pic/pid: конфіг (як дані), CLI, slug
+│   └── lifecycle.sh     # session_count, other_model_sessions, timer_check,
+│                        # spawn_idle_timer, splash_gc
 ├── catalog/
 │   ├── models.conf.tmpl   # шаблон каталогу (для generate-models.sh)
 │   ├── generate-models.sh # генерація models.conf з upstream (install.sh)
-│   ├── list-models.sh     # upstream-список моделей splash (кеш 24 год)
+│   ├── list-models.sh     # upstream-список моделей splash (кеш 24 год + снапшот)
+│   ├── splash-models-snapshot.tsv # vendor-снапшот upstream-списку (комітиться)
 │   └── models.conf        # ЗГЕНЕРОВАНИЙ (.gitignore; не редагувати)
 ├── agents/
 │   ├── claude/
@@ -268,7 +286,7 @@ catalog/generate-models.sh --prev <old.conf> --out <new.conf>   # з merge
 Тести (без реального Docker, splash і мережі — усе через моки `tests/mock_docker.sh`):
 
 ```bash
-bash tests/run.sh        # з кореня репозиторію; 21 тест-функція, 91 асерція
+bash tests/run.sh        # з кореня репозиторію; 37 тест-функцій, 191 асерція
 ```
 
 Рекомендація: проганяйте `shellcheck` перед комітами — скрипти вже містять точкові директиви (`# shellcheck disable=…`) для свідомо unquoted-змінних аргументів.

@@ -24,6 +24,8 @@ fi
 # Libraries under test. lifecycle.sh pulls in splash.sh -> common.sh and
 # catalog/models.conf through its own sourcing chain.
 . "$ROOT/lib/lifecycle.sh"
+# Shared launcher front-end (pic/pid): pulls its own deps through guards.
+. "$ROOT/lib/launcher.sh"
 
 # --- Assertion helpers --------------------------------------------------------
 
@@ -132,10 +134,16 @@ reset_state() {
       done
     fi
   done
-  rm -f "$MOCK_DIR"/splash-*.pid "$MOCK_DIR"/shared/splash-*.owner "$MOCK_DIR"/READY
+  rm -f "$MOCK_DIR"/splash-*.pid "$MOCK_DIR"/shared/splash-*.owner "$MOCK_DIR"/READY \
+    "$MOCK_DIR"/detach-diag.txt
   : > "$MOCK_DIR/kills.log"
   : > "$MOCK_DIR/volumes-rm.log"
   : > "$MOCK_DIR/run-count.log"
+  # Форензік-лог рішень (F3) — обрізаємо між тестами (TMPDIR ізольований у main()).
+  : > "${TMPDIR:-/tmp}/splash-stack.log" 2>/dev/null || true
+  # Відновлюємо README-фікстуру для мокованого curl (тест снапшот-фолбеку
+  # може її вилучати/замінювати; решта тестів покладається на її наявність).
+  cp "$ROOT/tests/fixtures/splash-readme-sample.md" "$MOCK_DIR/curl_readme.md"
   mock_clear_sessions
   mock_set_health ok
   mock_set_ready no
@@ -520,6 +528,16 @@ test_install_uninstall_roundtrip() {
   else
     _assert_fail "відсутній" "каталог" "stack lib/ скопійовано"
   fi
+  # Атомарна заміна (staging): після успішного install лишки .stage.*/.old
+  # відсутні (фаза 3 прибрала бек-апи, EXIT-trap — stage).
+  local stack="$SBX_HOME/.local/share/claude-agent-stack"
+  if ls -d "$stack"/.stage.* "$stack"/.lib.old "$stack"/.catalog.old \
+      "$stack"/.agents.old >/dev/null 2>&1; then
+    _assert_fail "лишки staging" "чисто" \
+      "після install лишки .stage.*/.old відсутні"
+  else
+    PASSED=$((PASSED + 1))
+  fi
   # .env створюється у stack-каталозі (не у корені HOME) — мод 600.
   perms="$(file_perms "$SBX_HOME/.local/share/claude-agent-stack/.env" 2>/dev/null)" || perms=""
   assert_eq "$perms" "600" ".env створено з правами 600"
@@ -887,6 +905,435 @@ test_install_default_model() {
     "свіжий install без TTY: фолбек DEFAULT_MODEL == перший slug каталогу"
 }
 
+# 28. lib/launcher.sh: agent-stack.conf читається ЯК ДАНІ (injection не
+#     виконується), дефолтний slug з конфіга, фолбек на перший запис каталогу,
+#     пріоритет env > conf.
+_launcher_usage_stub() { printf 'LAUNCHER_USAGE_STUB\n'; }
+
+test_launcher_conf_and_defaults() {
+  local out rc
+  local fake_root="$MOCK_DIR/fake-stack"
+  mkdir -p "$fake_root"
+
+  # (а) Конфіг з injection-рядком: sed-парсинг не виконує код.
+  #     При source такий рядок створив би файл-маркер; при data-парсингу — ні.
+  printf 'DEFAULT_MODEL=qwen4\nPWNED=$(touch %s/pwned-marker)\n' "$MOCK_DIR" \
+    > "$fake_root/agent-stack.conf"
+  rm -f "$MOCK_DIR/pwned-marker"
+  out="$(
+    { launcher_init _launcher_usage_stub "" "$fake_root"; printf 'SLUG=%s' "$LAUNCHER_SLUG"; } 2>/dev/null
+  )"
+  assert_eq "$out" "SLUG=qwen4" \
+    "launcher: conf читається ЯК ДАНІ (slug з DEFAULT_MODEL)"
+  [ ! -e "$MOCK_DIR/pwned-marker" ]
+  assert_rc $? 0 "launcher: conf-ін'єкція НЕ виконана (безпечний sed-парсинг)"
+
+  # (б) Conf-default, якого немає в каталозі -> фолбек на перший запис (qwen4).
+  printf 'DEFAULT_MODEL=nosuch-model\n' > "$fake_root/agent-stack.conf"
+  out="$(
+    { launcher_init _launcher_usage_stub "" "$fake_root"; printf 'SLUG=%s' "$LAUNCHER_SLUG"; } 2>&1
+  )"
+  assert_contains "$out" "SLUG=qwen4" \
+    "launcher: conf-default поза каталогом -> фолбек на перший slug"
+  assert_contains "$out" "відсутня в каталозі" \
+    "launcher: фолбек супроводжується warn"
+
+  # (в) Env-дефолт вищий за conf (і без фолбеків — явний).
+  printf 'DEFAULT_MODEL=nosuch-model\n' > "$fake_root/agent-stack.conf"
+  out="$(
+    { launcher_init _launcher_usage_stub "tiny-model" "$fake_root"; printf 'SLUG=%s' "$LAUNCHER_SLUG"; } 2>/dev/null
+  )"
+  assert_eq "$out" "SLUG=tiny-model" \
+    "launcher: env-дефолт має пріоритет над conf"
+
+  # (г) Без аргументів і без conf -> 'qwen4' (є у каталозі).
+  out="$(
+    { launcher_init _launcher_usage_stub "" "$ROOT"; printf 'SLUG=%s' "$LAUNCHER_SLUG"; } 2>/dev/null
+  )"
+  assert_eq "$out" "SLUG=qwen4" "launcher: жодного джерела -> дефолт qwen4"
+}
+
+# 29. lib/launcher.sh: CLI-парсинг — -h (usage+exit 0), gc (splash_gc+exit),
+#     --model <slug>, --model (picker зі stdin), решта аргументів — агента,
+#     невалідний явний slug -> die.
+test_launcher_cli() {
+  local out rc
+
+  # (а) -h -> usage-функція + exit 0.
+  out="$(launcher_init _launcher_usage_stub "" "$ROOT" -h 2>&1)"; rc=$?
+  assert_rc "$rc" 0 "launcher -h: rc 0"
+  assert_contains "$out" "LAUNCHER_USAGE_STUB" "launcher -h: викликано usage-функцію"
+
+  # (б) gc -> splash_gc (моки), exit 0.
+  out="$(launcher_init _launcher_usage_stub "" "$ROOT" gc 2>&1)"; rc=$?
+  assert_rc "$rc" 0 "launcher gc: rc 0"
+  assert_contains "$out" "очищення" "launcher gc: splash_gc summary"
+
+  # (в) --model <slug> + решта аргументів -> LAUNCHER_ARGS.
+  out="$(
+    { launcher_init _launcher_usage_stub "" "$ROOT" --model inkling-2-mini --continue -x; \
+      printf 'SLUG=%s ARGS=%s' "$LAUNCHER_SLUG" "${LAUNCHER_ARGS[*]}"; } 2>/dev/null
+  )"
+  assert_eq "$out" "SLUG=inkling-2-mini ARGS=--continue -x" \
+    "launcher --model <slug>: slug + решта аргументів"
+
+  # (г) --model без значення -> інтрактивний picker (stdin: номер 2).
+  local second
+  second="$(catalog_slugs | sed -n 2p)"
+  out="$(
+    printf '2\n' | { launcher_init _launcher_usage_stub "" "$ROOT" --model; \
+      printf 'SLUG=%s' "$LAUNCHER_SLUG"; } 2>/dev/null
+  )"
+  assert_eq "$out" "SLUG=$second" "launcher --model (picker): вибір за номером"
+
+  # (д) Невалідний ЯВНИЙ slug -> die (rc 1), жодних фолбеків.
+  rc=0
+  ( launcher_init _launcher_usage_stub "" "$ROOT" --model nosuch ) 2>/dev/null || rc=$?
+  assert_rc "$rc" 1 "launcher --model nosuch: die rc 1 (явний slug без фолбеків)"
+}
+
+# 30. splash_start: невдача wait_ready без маркера з мертвим pid —
+#     (а) раса лончерів (порт обслуговує інший сервер) -> rc 0, маркера нема;
+#     (б) краш (ніхто не слухає) -> rc 1, маркера нема;
+#     (в) повільне завантаження (процес живий) -> маркер + die (історична поведінка).
+test_splash_start_race() {
+  local rc out pid_file marker_pid model_on
+
+  # Приватний bin: splash-стаб, що одразу вмирає (раса/краш) + швидкий sleep
+  # (опитування wait_ready не тягнеться 5 с).
+  mkdir -p "$MOCK_DIR/race-bin"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$MOCK_DIR/race-bin/splash"
+  printf '#!/usr/bin/env bash\nexec %s 0.05\n' "$(command -v sleep)" \
+    > "$MOCK_DIR/race-bin/sleep"
+  chmod +x "$MOCK_DIR/race-bin/splash" "$MOCK_DIR/race-bin/sleep"
+
+  # (а) Раса: наш процес помер, але порт обслуговує інший сервер (health ok).
+  mock_set_health ok
+  out="$(
+    PATH="$MOCK_DIR/race-bin:$PATH"
+    SPLASH_READY_TIMEOUT=2
+    splash_start tiny-model 2>&1
+  )"; rc=$?
+  assert_rc "$rc" 0 "splash_start раса: чужий сервер на порту -> rc 0"
+  assert_contains "$out" "раса лончерів" "splash_start раса: повідомлення про расу"
+  assert_eq "$(marker_get_field 8003 pid)" "" \
+    "splash_start раса: маркер НЕ записано"
+
+  # (б) Краш: процес помер і ніхто не слухає (health down).
+  mock_set_health down
+  out="$(
+    PATH="$MOCK_DIR/race-bin:$PATH"
+    SPLASH_READY_TIMEOUT=2
+    splash_start tiny-model 2>&1
+  )"; rc=$?
+  assert_rc "$rc" 1 "splash_start краш: процес помер -> rc 1"
+  assert_contains "$out" "помер" "splash_start краш: повідомлення про смерть"
+  assert_eq "$(marker_get_field 8003 pid)" "" \
+    "splash_start краш: маркер НЕ записано (не мертвий pid у маркері)"
+
+  # (в) Повільне завантаження: ЖИвий mock-splash, timeout=0 -> маркер + die.
+  mock_set_health ok
+  out="$(
+    SPLASH_READY_TIMEOUT=0
+    splash_start tiny-model 2>&1
+  )"; rc=$?
+  assert_rc "$rc" 1 "splash_start slow-loader: die rc 1"
+  assert_contains "$out" "завантажує" "splash_start slow-loader: die-повідомлення"
+  marker_pid="$(marker_get_field 8003 pid)"
+  [ -n "$marker_pid" ]
+  assert_rc $? 0 "splash_start slow-loader: маркер записано (живий процес)"
+  # Стаб пише свій pid у splash-8003.pid — зачекаємо (до 2 с) і зіставимо.
+  pid_file="$MOCK_DIR/splash-8003.pid"
+  local i=0
+  while [ ! -f "$pid_file" ] && [ "$i" -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
+  if [ -f "$pid_file" ]; then
+    assert_eq "$marker_pid" "$(cat "$pid_file")" \
+      "splash_start slow-loader: pid у маркері == pid mock-стаба"
+  else
+    _assert_fail "немає" "є" "splash_start slow-loader: pid-файл стаба з'явився"
+  fi
+  model_on="$(marker_get_field 8003 model)"
+  assert_eq "$model_on" "test/Tiny-GGUF:Q4" \
+    "splash_start slow-loader: модель у маркері == каталожна"
+}
+
+# 31. lib/lifecycle.sh: other_model_sessions — живі сесії ІНШИХ моделей
+#     (для race-warning у pid) + sentinel -1 при збої запиту.
+test_other_model_sessions() {
+  local n rc
+
+  n="$(other_model_sessions qwen4)"
+  assert_eq "$n" "0" "other_model_sessions: без сесій -> 0"
+
+  mock_add_session qwen4
+  mock_add_session qwen4
+  mock_add_session qwen36-35b-a3b
+  n="$(other_model_sessions qwen4)"
+  assert_eq "$n" "1" "other_model_sessions: 2 свої + 1 чужа -> 1"
+  n="$(other_model_sessions qwen36-35b-a3b)"
+  assert_eq "$n" "2" "other_model_sessions: з погляду іншої моделі -> 2"
+
+  export MOCK_DOCKER_PS_FAIL=1
+  n="$(other_model_sessions qwen4)"; rc=$?
+  unset MOCK_DOCKER_PS_FAIL
+  assert_rc "$rc" 0 "other_model_sessions: збій docker -> rc 0 (sentinel)"
+  assert_eq "$n" "-1" "other_model_sessions: збій docker -> -1"
+}
+
+# 32. parse_env_file: allowlist AGENT_ENV_ALLOW + прозорість (info-рядок з
+#     іменами KEY, ніколи значень).
+test_parse_env_file_allowlist() {
+  local src dst out
+  src="$MOCK_DIR/allow.env"
+  dst="$MOCK_DIR/allow.out"
+  cat > "$src" <<'EOF'
+GOOD_KEY=good_value
+OTHER_KEY=other_value
+EOF
+
+  # (а) Без allowlist: обидва ключі проходять; info — імена KEY, не значення.
+  out="$(parse_env_file "$src" "$dst" 2>&1)"
+  assert_eq "$(cat "$dst")" "$(printf 'GOOD_KEY=good_value\nOTHER_KEY=other_value')" \
+    "allowlist: без AGENT_ENV_ALLOW проходять обидва ключі"
+  assert_contains "$out" "GOOD_KEY" "allowlist: info згадує GOOD_KEY"
+  assert_contains "$out" "OTHER_KEY" "allowlist: info згадує OTHER_KEY"
+  case "$out" in
+    *good_value*|*other_value*)
+      _assert_fail "значення у виводі" "лише імена" \
+        "allowlist: info-рядок показує ІМЕНА KEY, а не значення"
+      ;;
+    *) PASSED=$((PASSED + 1)) ;;
+  esac
+
+  # (б) З allowlist: лише дозволений ключ; інший — warn + пропуск.
+  export AGENT_ENV_ALLOW="GOOD_KEY"
+  out="$(parse_env_file "$src" "$dst" 2>&1)"
+  unset AGENT_ENV_ALLOW
+  assert_eq "$(cat "$dst")" "GOOD_KEY=good_value" \
+    "allowlist: з AGENT_ENV_ALLOW проходить лише ключ зі списку"
+  assert_contains "$out" "не в AGENT_ENV_ALLOW" \
+    "allowlist: warn про ключ поза allowlist"
+}
+
+# 33. list-models.sh: фолбек на vendor-снапшот — (а) офлайн без кешу;
+#     (б) README отримано, але таблицю не розпарсити (зміна формату upstream).
+test_list_models_snapshot_fallback() {
+  local out rc err snap
+  snap="$(cat "$ROOT/catalog/splash-models-snapshot.tsv")"
+
+  # (а) Офлайн: mock-curl немає README-фікстури (rc 7), кеш відсутній.
+  rm -f "$MOCK_DIR/curl_readme.md" "$TMPDIR/splash-models-cache.txt"
+  err="$MOCK_DIR/lm-a.err"
+  out="$(bash "$ROOT/catalog/list-models.sh" --format tsv 2>"$err")"; rc=$?
+  assert_rc "$rc" 0 "list-models: офлайн без кешу -> фолбек на снапшот (rc 0)"
+  assert_eq "$out" "$snap" "list-models: вивід == vendor-снапшот"
+  assert_contains "$(cat "$err")" "снапшот" \
+    "list-models: warn згадує vendor-снапшот"
+
+  # (б) Псування формату: README є, секції Models немає -> parse порожній.
+  printf '# Splash (зламаний зразок)\n\nТут немає таблиці моделей.\n' \
+    > "$MOCK_DIR/curl_readme.md"
+  rm -f "$TMPDIR/splash-models-cache.txt"
+  err="$MOCK_DIR/lm-b.err"
+  out="$(bash "$ROOT/catalog/list-models.sh" --refresh --format tsv 2>"$err")"; rc=$?
+  assert_rc "$rc" 0 "list-models: таблицю не вдалося розпарсити -> фолбек на снапшот (rc 0)"
+  assert_eq "$out" "$snap" "list-models: вивід == vendor-снапшот (зламана таблиця)"
+
+  # Прибрати кеш за собою (фікстуру README відновить reset_state наступного тесту).
+  rm -f "$TMPDIR/splash-models-cache.txt"
+}
+
+# 34. F1: splash_start запускає сервер у ОКРЕМІЙ процес-групу/сесію (perl
+#     setsid) із проігнорованими INT/QUIT/TSTP/HUP і дефолтним TERM — Ctrl-C
+#     чи закриття термінала більше не вбиває сервер (фікс інциденту 2026-12:
+#     IDE-термінал послав TERM/INT на групу, splash лишився у ній і помер).
+test_splash_start_detached() {
+  local rc out dpid my_pgid stub_pgid sigign i=0
+
+  mkdir -p "$MOCK_DIR/detach-bin"
+  cat > "$MOCK_DIR/detach-bin/splash" <<'STUB'
+#!/usr/bin/env bash
+# Стаб: фіксує власну pgrp + SigIgn (через /proc — у тестах є ps-СТАБ, який
+# підтримує лише lstart=, тож ps тут недоречний), пише pid-файл, живе 30 с.
+# Діагностика пишеться ОДНИМ записом у кінці (інакше тест може прочитати
+# напівзаповнений файл — гонка).
+port=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --port) port="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+diag=""
+if [ -r "/proc/$$/stat" ]; then
+  diag="$(awk '{print $5}' "/proc/$$/stat" 2>/dev/null)"
+fi
+if [ -r "/proc/$$/status" ]; then
+  sig="$(awk '/^SigIgn:/{print $2}' "/proc/$$/status" 2>/dev/null)"
+  if [ -n "$diag" ]; then
+    diag="$diag
+$sig"
+  else
+    diag="$sig"
+  fi
+fi
+printf '%s\n' "$diag" > "$MOCK_DIR/detach-diag.txt" 2>/dev/null
+[ -n "$port" ] && printf '%s\n' "$$" > "$MOCK_DIR/splash-$port.pid"
+sleep 30 &
+wait
+STUB
+  chmod +x "$MOCK_DIR/detach-bin/splash"
+
+  mock_set_health ok
+  mock_set_ready yes
+  out="$(
+    PATH="$MOCK_DIR/detach-bin:$PATH"
+    SPLASH_READY_TIMEOUT=10
+    splash_start tiny-model 2>&1
+  )"; rc=$?
+  assert_rc "$rc" 0 "detached: splash_start успішний шлях (rc 0)"
+
+  # Дочекатись діагностики стаба (пишеться одразу на старті).
+  while [ ! -s "$MOCK_DIR/detach-diag.txt" ] && [ "$i" -lt 40 ]; do
+    sleep 0.05; i=$((i + 1))
+  done
+
+  dpid="$(marker_get_field 8003 pid)"
+  [ -n "$dpid" ]
+  assert_rc $? 0 "detached: маркер містить pid стаба"
+
+  # pgid + SigIgn — через /proc (у тестах ps-СТАБ, тож ps недоречний;
+  # не-Linux: обидві перевірки пропускаються з нотаткою).
+  if [ -r "/proc/$$/stat" ]; then
+    my_pgid="$(awk '{print $5}' "/proc/$$/stat")"
+    stub_pgid="$(head -n1 "$MOCK_DIR/detach-diag.txt" 2>/dev/null | tr -d ' ')"
+    if command -v perl >/dev/null 2>&1; then
+      if [ -n "$stub_pgid" ] && [ "$stub_pgid" != "$my_pgid" ]; then
+        PASSED=$((PASSED + 1))
+      else
+        _assert_fail "${stub_pgid:-порожньо}" "!=$my_pgid" \
+          "detached: splash у окремій процес-групі (perl setsid)"
+      fi
+    else
+      printf '  ! pgid-перевірку пропущено: perl недоступний (фолбек без setsid)\n' >&2
+    fi
+
+    # SigIgn: біта INT (0x2) УСТАНОВЛЕНА, біта TERM (0x4000) ЗНЯТА.
+    sigign="$(sed -n 2p "$MOCK_DIR/detach-diag.txt" 2>/dev/null | tr -d ' ')"
+    if [ -n "$sigign" ]; then
+      if [ $((0x$sigign & 0x2)) -ne 0 ]; then
+        PASSED=$((PASSED + 1))
+      else
+        _assert_fail "$sigign" "INT ігнорується" \
+          "detached: SIGINT ігнорується (успадковано крізь exec)"
+      fi
+      if [ $((0x$sigign & 0x4000)) -eq 0 ]; then
+        PASSED=$((PASSED + 1))
+      else
+        _assert_fail "$sigign" "TERM не ігнорується" \
+          "detached: SIGTERM лишився дефолтним (graceful-зупинка збережена)"
+      fi
+    else
+      printf '  ! SigIgn-перевірку пропущено: немає другого рядка діагностики\n' >&2
+    fi
+  else
+    printf '  ! pgid/SigIgn-перевірки пропущено: /proc недоступний (не Linux)\n' >&2
+  fi
+
+  # Прибрати стаб і маркер за собою.
+  [ -n "$dpid" ] && kill -TERM "$dpid" 2>/dev/null
+  sleep 0.2
+  marker_remove 8003
+}
+
+# 35. F2: pic.sh/pid.sh ловлять INT/HUP — лончер доживає до spawn_idle_timer
+#     (інакше відривний сервер стає сиротою без таймера).
+test_launcher_signal_traps() {
+  grep -q "trap 'foreground_signal=1' INT HUP" "$ROOT/agents/claude/pic.sh"
+  assert_rc $? 0 "pic.sh: INT/HUP-трап присутній"
+  grep -q "trap 'foreground_signal=1' INT HUP" "$ROOT/agents/pi/pid.sh"
+  assert_rc $? 0 "pid.sh: INT/HUP-трап присутній"
+}
+
+# 36. F3: splash-stack.log фіксує рішення життєвого циклу (вердикти таймера,
+#     SIGTERM) — форензика «хто коли чому сервер зупинив».
+test_stack_forensic_log() {
+  local log sp_pid ts
+
+  log="${TMPDIR:-/tmp}/splash-stack.log"
+
+  # (а) timer_check з живою сесією → вердикт kept у лозі.
+  mock_add_session qwen4
+  timer_check qwen4 >/dev/null 2>&1
+  grep -q "timer_check slug=qwen4: sessions=1" "$log" 2>/dev/null
+  assert_rc $? 0 "forensic: timer_check логує вердикт (sessions=1, kept)"
+  mock_clear_sessions
+
+  # (б) шлях зупинки → «SIGTERM sent».
+  sp_pid="$(start_mock_splash 8000)"
+  ts="$(pid_start_ts "$sp_pid")"
+  mock_write_marker 8000 "$sp_pid" "$ts" "mock-model:latest"
+  timer_check qwen4 >/dev/null 2>&1
+  wait_for_term 8000
+  grep -q "SIGTERM sent" "$log" 2>/dev/null
+  assert_rc $? 0 "forensic: stop_splash логує SIGTERM sent"
+  wait "$sp_pid" 2>/dev/null || true
+
+  # (в) без маркера → «зовнішній, не чіпаємо».
+  timer_check qwen4 >/dev/null 2>&1
+  grep -q "no marker — external server, untouched" "$log" 2>/dev/null
+  assert_rc $? 0 "forensic: timer_check логує вердикт 'no marker'"
+}
+
+# 37. F4: veto-гейт — stop_splash із відмовляючою pre_kill_fn: rc 1, маркер
+#     зберігається, SIGTERM нема; із дозволяючою — звичайна зупинка. Сам гейт
+#     (_splash_stop_session_gate) відхиляє при живих сесіях і дозволяє без них.
+_veto_deny()  { return 1; }
+_veto_allow() { return 0; }
+
+test_stop_splash_veto() {
+  local sp_pid ts rc v
+
+  sp_pid="$(start_mock_splash 8000)"
+  ts="$(pid_start_ts "$sp_pid")"
+  mock_write_marker 8000 "$sp_pid" "$ts" "mock-model:latest"
+
+  # (а) відмовляючий гейт → зупинка заборонена, сервер і маркер цілі.
+  stop_splash qwen4 _veto_deny >/dev/null 2>&1; rc=$?
+  assert_rc "$rc" 1 "veto: відмовний гейт → rc 1"
+  v="$(marker_get_field 8000 pid)"
+  assert_eq "$v" "$sp_pid" "veto: маркер збережено"
+  assert_eq "$(mock_kills_log)" "" "veto: SIGTERM не надсилався"
+
+  # (б) дозволяючий гейт → звичайна зупинка.
+  stop_splash qwen4 _veto_allow >/dev/null 2>&1; rc=$?
+  assert_rc "$rc" 0 "veto: дозвільний гейт → rc 0"
+  wait_for_term 8000
+  grep -q "^TERM 8000 " "$MOCK_DIR/kills.log"
+  assert_rc $? 0 "veto: SIGTERM надіслано з дозвільним гейтом"
+  wait "$sp_pid" 2>/dev/null || true
+
+  # (в) сам гейт: жива сесія → відхиляє; немає → дозволяє.
+  mock_add_session qwen4
+  _splash_stop_session_gate qwen4; rc=$?
+  assert_rc "$rc" 1 "gate: жива сесія → вето"
+  mock_clear_sessions
+  _splash_stop_session_gate qwen4; rc=$?
+  assert_rc "$rc" 0 "gate: без сесій → дозвіл"
+
+  # (г) timer_check із живою сесією → сервер ніколи не зупиняється.
+  : > "$MOCK_DIR/kills.log"   # прибрати TERM від підкейсу (б)
+  sp_pid="$(start_mock_splash 8000)"
+  ts="$(pid_start_ts "$sp_pid")"
+  mock_write_marker 8000 "$sp_pid" "$ts" "mock-model:latest"
+  mock_add_session qwen4
+  timer_check qwen4 >/dev/null 2>&1; rc=$?
+  assert_rc "$rc" 0 "gate: timer_check із сесією → rc 0"
+  assert_eq "$(mock_kills_log)" "" "gate: timer_check із сесією → без SIGTERM"
+  mock_clear_sessions
+  wait "$sp_pid" 2>/dev/null || true
+}
+
 # --- Main ---------------------------------------------------------------------
 
 main() {
@@ -930,7 +1377,17 @@ main() {
     test_generate_models_atomicity \
     test_generate_models_pi_sync \
     test_model_picker \
-    test_install_default_model
+    test_install_default_model \
+    test_splash_start_race \
+    test_launcher_conf_and_defaults \
+    test_launcher_cli \
+    test_other_model_sessions \
+    test_parse_env_file_allowlist \
+    test_list_models_snapshot_fallback \
+    test_splash_start_detached \
+    test_launcher_signal_traps \
+    test_stack_forensic_log \
+    test_stop_splash_veto
   do
     printf '▶ %s\n' "$t"
     reset_state
