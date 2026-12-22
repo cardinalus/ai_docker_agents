@@ -349,6 +349,23 @@ if [ "$WANT_PI" -eq 1 ]; then
   fi
 fi
 
+# --- Context7 MCP: інформативний warning, якщо ключ не підхоплено з .env ---------------
+# І pic, і pid реєструють Context7 MCP; без ключа обидва працюють АНОНІМНО
+# (низькі ліміти) — це не помилка, а стан за замовчуванням. Попереджаємо лише
+# коли .env уже існує, але ключ у ньому не заповнено.
+if [ "$WANT_CLAUDE" -eq 1 ] || [ "$WANT_PI" -eq 1 ]; then
+  c7_env_src=""
+  if [ -f "$PWD/.env" ]; then
+    c7_env_src="$PWD/.env"
+  elif [ -f "$INSTALL_DIR/.env" ]; then
+    c7_env_src="$INSTALL_DIR/.env"
+  fi
+  if [ -n "$c7_env_src" ] && ! grep -Eq '^CONTEXT7_API_KEY=.+' "$c7_env_src"; then
+    info "CONTEXT7_API_KEY відсутній у $c7_env_src — Context7 MCP (pic і pid) працюватиме АНОНІМНО (низькі ліміти)"
+    info "Ключ: https://context7.com/dashboard?tab=settings (формат ctx7sk-...; безкоштовно — 1000 викликів/міс)"
+  fi
+fi
+
 # --- 7/10. Launchers -----------------------------------------------------------------------
 step "7/10" "Встановлення лончерів у $BIN_DIR..."
 mkdir -p "$BIN_DIR"

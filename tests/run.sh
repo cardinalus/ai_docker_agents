@@ -1410,6 +1410,43 @@ PREVEOF
     "kv-seed: нова Muse Glimmer → --kv-format q4_gs32_zpf16"
 }
 
+# 39. context7_mcp_config_json: keyed-режим містить env-посилання на ключ і
+#     exposure direct; anon-режим — БЕЗ Authorization headers; невідомий режим
+#     відкидається (rc != 0).
+test_context7_mcp_config() {
+  local keyed anon rc
+
+  keyed="$(context7_mcp_config_json keyed)"
+  rc=$?
+  assert_rc "$rc" 0 "context7: keyed-режим — rc 0"
+  assert_contains "$keyed" '"url":"https://mcp.context7.com/mcp"' "context7: url сервера"
+  assert_contains "$keyed" '"Authorization":"Bearer ${CONTEXT7_API_KEY}"' "context7: keyed — env-посилання, не literal-ключ"
+  assert_contains "$keyed" '"exposure":"direct"' "context7: keyed — exposure direct"
+  if printf '%s' "$keyed" | grep -q 'ctx7sk'; then
+    _assert_fail "знайдено" "відсутній" "context7: keyed — жодних literal-ключів у конфізі"
+  else
+    PASSED=$((PASSED + 1))
+  fi
+
+  anon="$(context7_mcp_config_json anon)"
+  rc=$?
+  assert_rc "$rc" 0 "context7: anon-режим — rc 0"
+  assert_contains "$anon" '"exposure":"direct"' "context7: anon — exposure direct"
+  if printf '%s' "$anon" | grep -q 'Authorization'; then
+    _assert_fail "знайдено" "відсутній" "context7: anon — без Authorization headers"
+  else
+    PASSED=$((PASSED + 1))
+  fi
+
+  context7_mcp_config_json bogus >/dev/null 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    PASSED=$((PASSED + 1))
+  else
+    _assert_fail "0" "ненульовий" "context7: невідомий режим відкидається"
+  fi
+}
+
 # --- Main ---------------------------------------------------------------------
 
 main() {
@@ -1431,6 +1468,7 @@ main() {
     test_catalog_validate \
     test_parse_env_file \
     test_env_file_flag \
+    test_context7_mcp_config \
     test_marker_roundtrip \
     test_session_count \
     test_timer_check_no_stop \

@@ -122,10 +122,12 @@ model_name="$(pi_tuning_get "$slug" 5)"
 secrets_tmp=""
 tmp_settings=""
 tmp_models=""
+tmp_mcp=""
 cleanup_tmp() {
   if [ -n "${secrets_tmp:-}" ]; then rm -f "$secrets_tmp"; fi
   if [ -n "${tmp_settings:-}" ]; then rm -f "$tmp_settings"; fi
   if [ -n "${tmp_models:-}" ]; then rm -f "$tmp_models"; fi
+  if [ -n "${tmp_mcp:-}" ]; then rm -f "$tmp_mcp"; fi
   return 0
 }
 trap cleanup_tmp EXIT
@@ -159,7 +161,7 @@ ensure_splash "$slug"
 # повна ізоляція (per-session bind-mount конфігів) — задокументоване обмеження.
 other_n="$(other_model_sessions "$slug")"
 if [ "$other_n" -gt 0 ]; then
-  warn "у томі pi-agent-state живі сесії інших моделей ($other_n) — pid перезапише settings.json/models.json під цей запуск; після їх завершення наступні запити цих сесій підуть до вашої моделі (last-writer-wins)"
+  warn "у томі pi-agent-state живі сесії інших моделей ($other_n) — pid перезапише settings.json/models.json/mcp.json під цей запуск; після їх завершення наступні запити цих сесій підуть до вашої моделі (last-writer-wins)"
 fi
 
 # --- Write pi config INTO THE VOLUME (host stays clean) --------------------------
@@ -213,6 +215,25 @@ docker run --rm -i -v "$PI_STATE_VOL":/s "$PI_STATE_IMAGE" \
 rm -f "$tmp_settings" "$tmp_models"
 tmp_settings=""
 tmp_models=""
+
+# --- Context7 MCP: user-level сервер у томі (дзеркало pic.sh) ------------------------
+# Рішення keyed/anon приймається при кожному запуску із фактичного стану .env:
+# якщо CONTEXT7_API_KEY підхоплено — у конфізі зберігається лише посилання на
+# ${CONTEXT7_API_KEY} (pi розв'язує змінну на конекті; секрет не осідає в томі),
+# інакше — анонімний конфіг без headers (низькі ліміти). mcp.json перезаписується
+# щоразу — як settings.json/models.json (той самий last-writer-wins).
+tmp_mcp="$(mktemp)"
+if [ -n "$secrets_tmp" ] && grep -Eq '^CONTEXT7_API_KEY=.+' "$secrets_tmp"; then
+  context7_mcp_config_json keyed > "$tmp_mcp"
+  info "Context7 MCP увімкнено (автентифіковано через CONTEXT7_API_KEY)"
+else
+  context7_mcp_config_json anon > "$tmp_mcp"
+  info "Context7 MCP увімкнено (анонімно; додайте CONTEXT7_API_KEY у .env для вищих лімітів)"
+fi
+docker run --rm -i -v "$PI_STATE_VOL":/s "$PI_STATE_IMAGE" \
+  sh -c 'cat > /s/agent/mcp.json && chown 1000:1000 /s/agent/mcp.json' < "$tmp_mcp"
+rm -f "$tmp_mcp"
+tmp_mcp=""
 
 # --- DooD (docker.sock) — OPT-IN через PID_DOOD=1 -----------------------------------
 # Дефолт ВИМКНЕНО: сокет = повний доступ до Docker-демона (root на хості) =

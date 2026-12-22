@@ -353,6 +353,29 @@ EOF
   return 1
 }
 
+# --- Context7 MCP ----------------------------------------------------------------
+# context7_mcp_config_json <keyed|anon> — виводить JSON-об'єкт реєстрації
+# Context7 MCP-сервера для user-level mcp.json (pi читає його з
+# ~/.pi/agent/mcp.json; у контейнері pid — /home/node/.pi/agent/mcp.json з тому).
+# keyed: Bearer-заголовок посилається на env-змінну ${CONTEXT7_API_KEY} — pi
+# розв'язує посилання на конекті, тому секрет не осідає в конфізі.
+# anon: без заголовка (низькі ліміти Context7).
+# Дзеркалить конфіг, який pic.sh генерує для Claude Code через --mcp-config.
+context7_mcp_config_json() {
+  case "${1:-anon}" in
+    keyed)
+      printf '%s\n' '{"mcpServers":{"context7":{"url":"https://mcp.context7.com/mcp","headers":{"Authorization":"Bearer ${CONTEXT7_API_KEY}"},"exposure":"direct","description":"Up-to-date library documentation and code examples via Context7 (tools: resolve-library-id, query-docs)"}}}'
+      ;;
+    anon)
+      printf '%s\n' '{"mcpServers":{"context7":{"url":"https://mcp.context7.com/mcp","exposure":"direct","description":"Up-to-date library documentation and code examples via Context7 (tools: resolve-library-id, query-docs)"}}}'
+      ;;
+    *)
+      printf 'context7_mcp_config_json: невідомий режим: %s (очікується keyed|anon)\n' "$1" >&2
+      return 1
+      ;;
+  esac
+}
+
 # --- Misc ---------------------------------------------------------------------
 # ts_now — echoes current epoch seconds.
 ts_now() {
