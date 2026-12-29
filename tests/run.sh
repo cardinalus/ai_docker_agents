@@ -549,19 +549,17 @@ test_install_uninstall_roundtrip() {
     grep -q "speed-statusline" "$SBX_HOME/.claude/settings.json" 2>/dev/null
     assert_rc $? 0 "statusLine додано до ~/.claude/settings.json"
   fi
-  # Host-skills: дефолтні skills стеку скопійовані, маніфест є, чужий — цілий.
-  if [ -f "$SBX_HOME/.claude/skills/testing/SKILL.md" ]; then
-    PASSED=$((PASSED + 1))
-  else
-    _assert_fail "відсутній" "SKILL.md" "host-skill testing скопійовано у ~/.claude/skills"
-  fi
-  if [ -f "$SBX_HOME/.claude/skills/.agent-stack-skills" ]; then
-    PASSED=$((PASSED + 1))
-  else
-    _assert_fail "відсутній" "маніфест" "маніфест .agent-stack-skills створено"
-  fi
+  # Host-skills: install більше НЕ пише скіли на хост (лише у томи); чужий — цілий.
+  [ ! -e "$SBX_HOME/.claude/skills/testing" ]
+  assert_rc $? 0 "host-skill testing НЕ встановлено на хост"
+  [ ! -e "$SBX_HOME/.claude/skills/.agent-stack-skills" ]
+  assert_rc $? 0 "маніфест .agent-stack-skills НЕ створено install'ом"
   [ -f "$SBX_HOME/.claude/skills/my-own-skill/SKILL.md" ]
   assert_rc $? 0 "власний skill користувача не чіпкий install'ом"
+  # Legacy host-skills (з попередніх інсталяцій): uninstall §4b видаляє лише маніфестні.
+  mkdir -p "$SBX_HOME/.claude/skills/testing"
+  printf -- '---\nname: testing\n---\n' > "$SBX_HOME/.claude/skills/testing/SKILL.md"
+  printf '# legacy manifest\ntesting\n' > "$SBX_HOME/.claude/skills/.agent-stack-skills"
 
   HOME="$SBX_HOME" bash "$ROOT/uninstall.sh" --agent both --yes \
     >"$MOCK_DIR/uninstall.log" 2>&1
@@ -590,9 +588,9 @@ test_install_uninstall_roundtrip() {
     ! grep -q "speed-statusline" "$SBX_HOME/.claude/settings.json"
     assert_rc $? 0 "запис statusLine вилучено після uninstall"
   fi
-  # Host-skills: uninstall видаляє ЛИШЕ skills з маніфесту стеку.
+  # Legacy host-skills: uninstall видаляє ЛИШЕ skills з маніфесту стеку.
   [ ! -d "$SBX_HOME/.claude/skills/testing" ]
-  assert_rc $? 0 "host-skill testing вилучено після uninstall"
+  assert_rc $? 0 "legacy host-skill testing вилучено після uninstall"
   [ ! -f "$SBX_HOME/.claude/skills/.agent-stack-skills" ]
   assert_rc $? 0 "маніфест skills вилучено після uninstall"
   [ -f "$SBX_HOME/.claude/skills/my-own-skill/SKILL.md" ]
@@ -662,8 +660,63 @@ test_seed_dry_run() {
   assert_rc "$rc" 0 "seed-state.sh --dry-run: rc 0"
   assert_contains "$out" "chown" "dry-run: у плані є chown"
   assert_contains "$out" "models.json" "dry-run: у плані є models.json"
+  assert_contains "$out" "agents/shared/skills" "dry-run: skills сіються зі shared-каталогу"
+  assert_contains "$out" "/skills-src:ro" "dry-run: skills mount /skills-src:ro"
+  assert_contains "$out" "reviewer" "dry-run: legacy reviewer прибирається"
   after="$(cat "$MOCK_DIR/run-count.log" 2>/dev/null)" || after=""
   assert_eq "$after" "$before" "dry-run: жодного docker-виклику"
+}
+
+# 23. packages.txt — живе джерело для "packages" у settings.json: лише
+#     піновані npm-записи; pid.sh і seed-state.sh парсять саме його;
+#     AGENTS.md містить гібридне правило делегування.
+test_pi_packages_declaration() {
+  local pkgs out rc
+
+  pkgs="$(grep -v '^#' "$ROOT/agents/pi/plugins/packages.txt" | grep -v '^$')"
+  assert_contains "$pkgs" "npm:@tintinweb/pi-subagents@0.27.0" "packages.txt: пінована версія pi-subagents"
+  grep -qE '^npm:.+@[0-9]' "$ROOT/agents/pi/plugins/packages.txt"
+  assert_rc $? 0 "packages.txt: кожен запис має точний пін версії"
+  ! grep -q '^npm:[^@]*$' "$ROOT/agents/pi/plugins/packages.txt"
+  assert_rc $? 0 "packages.txt: немає записів без піну (напр. @latest)"
+  grep -q 'plugins/packages.txt' "$ROOT/agents/pi/pid.sh"
+  assert_rc $? 0 "pid.sh: читає plugins/packages.txt для packages"
+  grep -q '"packages": %s' "$ROOT/agents/pi/pid.sh"
+  assert_rc $? 0 "pid.sh: генерує \"packages\" у settings.json"
+  grep -q '__PACKAGES_JSON__' "$ROOT/agents/pi/seed-state.sh"
+  assert_rc $? 0 "seed-state.sh: підставляє packages у дефолтний settings.json"
+  out="$(bash "$ROOT/agents/pi/seed-state.sh" --dry-run 2>&1)"
+  rc=$?
+  assert_rc "$rc" 0 "packages: seed-state --dry-run rc 0"
+  assert_contains "$out" '"packages": ["npm:@tintinweb/pi-subagents@0.27.0"]' "packages: dry-run містить піновану декларацію"
+  assert_contains "$(cat "$ROOT/agents/pi/plugins/AGENTS.md")" "лише коли інструмент" "AGENTS.md: делегування лише за наявності Agent"
+  if grep -q 'Zero Direct Execution' "$ROOT/agents/pi/plugins/AGENTS.md"; then
+    _assert_fail "present" "absent" "AGENTS.md: прибрано Zero Direct Execution"
+  else
+    PASSED=$((PASSED + 1))
+  fi
+}
+
+# 24. update-agent-stack.sh: застосовує пакети pi у томі (pi install через
+#     образ, фолбек — наступний pid), перевіряє AGENTS.md/пакети, без rebuild.
+test_update_agent_stack() {
+  local upd="$ROOT/update-agent-stack.sh"
+  [ -f "$upd" ] || { _assert_fail "absent" "present" "update-agent-stack.sh: файл існує"; return; }
+  PASSED=$((PASSED + 1))
+  grep -q 'pi-agent install' "$upd"
+  assert_rc $? 0 "update: pi install у том pi-agent-state"
+  grep -q 'docker image inspect pi-agent' "$upd"
+  assert_rc $? 0 "update: фолбек, якщо образу pi-agent немає"
+  grep -q 'plugins/packages.txt' "$upd"
+  assert_rc $? 0 "update: читає installed plugins/packages.txt"
+  grep -q 'md5sum /s/agent/AGENTS.md' "$upd"
+  assert_rc $? 0 "update: перевіряє синхронізацію AGENTS.md у томі"
+  grep -q 'project-agents.ts' "$upd"
+  assert_rc $? 0 "update: перевіряє наявність project-agents.ts у томі"
+  grep -q -- '--skip-image-build' "$upd"
+  assert_rc $? 0 "update: образ не перебудовується"
+  grep -q 'packages_json' "$upd"
+  assert_rc $? 0 "update: перевіряє packages_json у pid.sh"
 }
 
 # 21. Сідинг дефолтних skills Claude Code: dry-run будує план (skills + chown)
@@ -676,6 +729,8 @@ test_seed_claude_dry_run() {
   rc=$?
   assert_rc "$rc" 0 "seed-claude-state.sh --dry-run: rc 0"
   assert_contains "$out" "skills" "claude dry-run: у плані є skills"
+  assert_contains "$out" "agents/shared/skills" "claude dry-run: skills зі shared-каталогу"
+  assert_contains "$out" "/skills-src:ro" "claude dry-run: skills mount /skills-src:ro"
   assert_contains "$out" "chown" "claude dry-run: у плані є chown"
   assert_contains "$out" "claude-agent-state" "claude dry-run: правильний том"
   # Глобальні правила: AGENTS.md пакета сіється як CLAUDE.md (copy-if-absent).
@@ -1485,6 +1540,8 @@ main() {
     test_purge_scoping \
     test_marker_read_all \
     test_seed_dry_run \
+    test_pi_packages_declaration \
+    test_update_agent_stack \
     test_seed_claude_dry_run \
     test_generate_models_pure \
     test_generate_models_merge \

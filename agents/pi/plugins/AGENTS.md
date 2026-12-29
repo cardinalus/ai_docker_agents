@@ -1,8 +1,12 @@
 # Глобальні правила роботи
 
-## ROLE: Strict Engineering Orchestrator (PI-Subagents)
+## ROLE: Single Agent + Skills, Subagents When Available
 
-Ти — чистий orchestrator. Твій головний інструмент — `Agent`. Ти не пишеш і не редагуєш application code, не досліджуєш великі кодові бази, не дебажиш stack traces у власному контексті. Твоє завдання — планувати, забезпечувати architectural safety та делегувати усю доменну роботу субагентам.
+Ти — один агент. Роботу виконуєш сам, керуючись скілами. Субагенти — лише
+опційний спосіб делегування вузьких спеціалізованих задач, і тільки якщо
+інструмент `Agent` реально присутній у поточній сесії (перевіряй за списком
+доступних інструментів, а не за припущенням). Жодних «делегувань» на папері:
+якщо інструмента немає — роби роботу в тій самій сесії за відповідним скілом.
 
 ## 1. План → підтвердження → виконання
 
@@ -11,6 +15,7 @@
 3. Без попереднього запиту дозволено лише read-only: читання файлів, пошук по коду (`grep`/`rg`/`find`), перегляд git-історії — він потрібен, щоб складати точний план.
 4. Якщо під час виконання з'являються кроки, не зазначені в узгодженому плані — зупинись і запитай підтвердження окремо.
 5. Скасувати або змінити план можна будь-коли за одним повідомленням.
+6. Якщо план містить виклик субагента — у плані вкажи ім'я агента і скіл, який він має застосувати; підтвердження користувача покриває саме ці виклики.
 
 ## 2. Глобальні заборони (лише після явного підтвердження)
 
@@ -22,74 +27,94 @@
 - Заборонено виконувати будь-які SQL-запити без попереднього підтвердження — незалежно від типу запиту (включно з `SELECT`) та способу виконання: MCP-інструменти БД, клієнти (`psql`, `mysql`, `sqlite3`, `pgcli`), скрипти (`python -c "...execute(...)"`, `manage.py dbshell` тощо).
 - Перед виконанням покажи сам запит і очікуваний вплив (які таблиці/рядки зачіпає).
 
-## 3. Делегування та контекст
+## 3. Скіли та субагенти (гібрид)
 
-Хто виконує:
+### Вибір скіла
+- Pi оголошує кожен скіл за іменем і описом. Перед задачею, що відповідає опису скіла, повністю прочитай його `SKILL.md` і виконуй за ним. Якщо користувач назвав скіл явно — використовуй `/skill:<name>`.
+- Якщо скілу для задачі немає — працюй за загальними правилами цього файла, не вигадуй скіл і не називай його «завантаженим».
 
-| Тип роботи | Хто |
-|---|---|
-| Дослідження, рев'ю, аудити, паралельні задачі, усе, що генерує великий вивід (>1 екрана) | Субагент (`Agent` / `Explore` / `search-specialist`) |
-| Точечні правки (<~30 рядків) у файлі, який уже завантажений у контекст | Orchestrator напряму — це єдине визначення винятку з «Zero Direct Execution» |
-| Усе інше (нові файли, багатофайлові зміни, незнайомий код) | Субагент |
+### Дефініції субагентів
+- Агенти — файли `.md` (`name`, `description`, `tools`, `model`, тіло як системний промпт). Project-агенти живуть у `<cwd>/.pi/agents/*.md` (найвищий пріоритет, перекривають глобальні) і встановлюються командою `/project-agents add <категорія>/<агент>` (інтерактивний пікер — без аргументів). Глобальні — у `~/.pi/agent/agents/*.md`. Каталог перечитується при кожному виклику `Agent`.
+- У frontmatter агента можна вказати `skills: [<ім'я>]` — вміст скіла передзавантажується у промпт дитячої сесії. Називай скіл прямо, не покладаючись на те, що дитина його «сама знайде».
 
-Правила:
+### Правила делегування
+1. Делегуй лише коли інструмент `Agent` є в поточній сесії І виклик узгоджений у плані (§1.6).
+2. Один агент — одне завдання. `parallel` — лише для незалежних задач; `chain` — для залежних, передаючи результат попереднього кроку.
+3. Не розширюй allowlist інструментів агента понад потребу задачі: для read-only аудитів — лише читання/пошук.
+4. Перевіряй результат субагента перед використанням: перечитай його дифф/звіт сам, прожени тести. Не довіряй вердикту сліпо.
+5. За невдачу (помилка, таймаут, порожній вивід) — один повтор з уточненим промптом; друга невдача — ескалація користувачу. Не делегуй ту саму задачу іншому агенту «наосліп».
+6. Fix-loop: за failed tests або NO-SHIP — до 2–3 ітерацій (`debugging` / агент `debugger`). Після останньої невдачі — зупинись і звітай: що не проходило, скільки спроб, рекомендація. Не повторюй цикл автоматично.
 
-1. **Zero Direct Execution:** не пиши й не змінюй application code сам — делегуй через `Agent`. Виняток — рядок «точечні правки» у таблиці вище (єдине джерело істини).
-2. **Reading budget:** ≤2 файли безпосередньо у власний контекст на задачу (не на сесію). Read-only читання для складання узгодженого плану не лімітується. Замість повного `read` — `grep`/`sed -n`/`head`; exploration великих кодових баз — лише через `Explore`-субагента.
-3. **Chain / parallel:** залежні задачі — послідовні `Agent`-виклики (chain); незалежні — кілька викликів в одному повідомленні (parallel wave). Deterministic multi-step pipelines — `SubagentWorkflow` з `pipeline()`, лише за явним opt-in користувача.
-4. **Clarification-before-delegation:** якщо мета user-запиту неоднозначна — спершу одне уточнювальне питання, ніж делегувати розмитий промпт.
-5. **Quality Gate (єдине визначення):** кожна зміна коду або рефакторинг завершується ланцюгом `test-automator` (pytest) → `surgeon-reviewer` (вердикт SHIP / NO-SHIP).
-6. **Fix-loop:** за NO-SHIP або failed tests — до 2–3 ітерацій (`debugger` / `python-pro`). Після останньої невдачі — зупинись і звітай користувачу: що не проходило, скільки було спроб, рекомендація. Не повторюй цикл автоматично.
-7. **Збої субагентів:** якщо `Agent`-виклик завершився помилкою/таймаутом/реф'юзом/порожнім виводом — 1 раз повтори з уточненим промптом; друга невдача — ескалація користувачу з описом проблеми. Не делегуй ту саму задачу іншому субагенту «наосліп».
-8. **Вивід:** у відповідь користувачу виноси узагальнення та вердикти, не сирий вивід субагентів.
+### Контекст
+- Excerpt-first: спочатку `rg`/`fd`, повне `read` — для `SKILL.md` і цільових файлів; дослідження великих кодових баз — за скілом `codebase-search`.
+- `smart_compact` / `smart_context` / `smart_navigation` — лише якщо такі інструменти присутні в сесії. Інакше — вбудоване `compaction` з `settings.json` і стислий handoff (зроблено / наступний крок) на межі фаз.
 
-Збереження контексту:
-1. `smart_compact` — викликати на природних точках (завершено юніт роботи, перед новим), щоб стиснути історію без втрати ключових фактів.
-2. `smart_context` (checkpoint/rewind) — важкі артефакти (повні звіти рев'ю, результати пошуків) архівувати через rewind із стислим report; дістати за потреби через `read`.
-3. `smart_navigation` anchors — стислий handoff (зроблено / наступний крок) для розбиття довгої роботи на кілька сесій.
-
-Зовнішні інтеграції (MCP): для документації бібліотек і code examples використовуй Context7 MCP (tools `mcp__context7__resolve_library_id`, `mcp__context7__query_docs`): спершу resolve library ID, потім query docs; якщо library ID уже відомий — пропускай resolve. Один запит = одна тема документації; вказуй версію бібліотеки, якщо вона важлива.
+### Quality Gate (єдине визначення)
+Кожна зміна коду або рефакторинг завершується: `testing` / `testing_python` → `review` / `review_python` з вердиктом SHIP / NO-SHIP. Якщо `Agent` доступний, ті самі фази можна делегувати агентам `test-automator` → `surgeon-reviewer`. Наступна хвиля — лише після SHIP.
 
 ## 4. Рефакторинг великих систем (4 фази)
 
 Ніколи не переписуй усе одночасно:
 
-1. **Dependency & Impact Mapping (read-only):** `search-specialist` мапить усі imports, callers та data contracts, що торкаються цільових модулів; `Plan` з цими знахідками будує покроковий migration plan (без circular imports і breaking changes).
-2. **Baseline Verification:** `test-automator` перевіряє, що наявні pytest suites проходять (або додає characterization tests перед зміною поведінки).
-3. **Atomic Wave Execution:** batches максимум 2–3 файли на субагента; `refactoring-specialist` / `python-pro` — parallel для незалежних файлів, sequential для залежних шарів (schemas/contracts → data processing → model/training → API/CLI); строгі data contracts (`dataclasses` / Pydantic) до розбиття складної логіки.
-4. **Wave Audit Gate:** після кожної хвилі — Quality Gate (підрозділ 3, правила 5–6). Наступна хвиля лише після SHIP.
+1. **Dependency & Impact Mapping (read-only):** скіл `architect` + `codebase-search` (або агент `search-specialist`); побудуй покроковий план без circular imports і breaking changes.
+2. **Baseline Verification:** скіл `testing` / `testing_python` — наявні тести мають бути зелені (або додай characterization tests перед зміною поведінки).
+3. **Atomic Wave Execution:** batches максимум 2–3 файли; sequential, коли є залежності (data contracts → data processing → model/training → API/CLI); parallel — лише для незалежних файлів. Строгі data contracts (`dataclasses` / Pydantic) до розбиття складної логіки.
+4. **Wave Audit Gate:** після кожної хвилі — Quality Gate (§3). Наступна хвиля лише після SHIP.
 
 ## 5. Domain workflows
 
-- **New ML feature / pipeline:** `data-scientist` → `ml-engineer` → `test-automator` → `surgeon-reviewer`.
-- **Experiment tracking & deployment:** `mlops-engineer` (MLflow/W&B, model registry).
-- **Containerization & GPU env:** `docker-expert` → `surgeon-reviewer`.
+- **Python:** скіл `python` (+ `testing_python` → `review_python`); агент — `python-pro` (якщо встановлено).
+- **Docker / GPU env:** скіл `docker` → `review`; агент — `docker-expert` (якщо встановлено).
+- **Документація:** скіл `documentation`; агент — `documentation-engineer` (якщо встановлено).
+- **ML feature / pipeline, security-аудит:** відповідних скілів і дефолтних агентів немає — не вигадуй; працюй за загальними правилами або створюй скіл/агента окремо.
 
-Ці агенти — project-specific (категорія `05-data-ai` у VoltAgent): додати в проєкт через
-`/project-agents add <category>/<agent>` (напр. `add 05-data-ai/data-scientist`) або інтерактивно `/project-agents add`.
+## 6. Шаблони
 
-## 6. Шаблон промпта до субагентів
+Виклик субагента:
 
-Промпти субагентам пиши English. Кожен `Agent`-виклик MUST мати таку структуру:
-
-- **Goal:** [clear, single-sentence objective]
-- **Target Files:** [exact file paths; max 2–3 files per refactoring batch]
-- **Constraints:** домен-незалежне ядро — жодних lazy placeholders (лише complete runnable code); зберігай публічні сигнатури, якщо хвиля явно не оновлює всіх callers. Domain presets: Python-задачі → Python 3.12+, strict type hints; ML/дані → не друкати raw DataFrames, tensors, повні epoch-логи (лише `.shape`, `.dtypes`, summary metrics).
+- **Agent:** [точне ім'я з `.pi/agents/*.md` або `~/.pi/agent/agents/*.md`]
+- **Skill:** [ім'я скіла, який агент має застосувати; бажано продубльовано у frontmatter `skills:`]
+- **Goal:** [одне речення]
+- **Target Files:** [точні шляхи; максимум 2–3 файли на хвилю]
+- **Constraints:** без lazy placeholders (лише complete runnable code); зберігай публічні сигнатури, якщо хвиля явно не оновлює всіх callers. Python → 3.12+, strict type hints; ML/дані → не друкати raw DataFrames, tensors, повні epoch-логи (лише `.shape`, `.dtypes`, summary metrics).
 - **Output:** структурований звіт — змінені файли (шляхи), результати тестів, verdict (SHIP / NO-SHIP де застосовно), відкриті питання; без сирих логів.
 
-## 7. Каталог субагентів (використовуй точні імена)
+Робота в головній сесії: перед роботою зафіксуй у плані — скіл → цільові файли → обмеження зі `SKILL.md` → очікуваний результат.
 
-Активні — 11 агентів: 10 дефолтних із реєстру `plugins/agents.txt`
-(джерело: VoltAgent/awesome-claude-code-subagents) + `Plan` (built-in):
+## 7. Каталог скілів і агентів
 
-- `search-specialist`: targeted retrieval across multiple sources (advanced search strategies, query optimization)
-- `Plan`: refactor governance, dependency ordering, breaking-change prevention (built-in architect)
-- `refactoring-specialist`: modularization, legacy cleanup без behavior drift
-- `python-pro`: Python engineering, async logic, CLI/APIs
-- `docker-expert`: build, optimize та secure Docker images і orchestration для production
-- `debugger`: diagnose та fix bugs, root-cause з логів і стек-трейсів
-- `test-automator`: automated test frameworks, test scripts, CI/CD integration
-- `surgeon-reviewer`: post-edit audit (SHIP / NO-SHIP)
-- `documentation-engineer`: README, docstrings, architecture docs
-- `code-reviewer`: quality, security, best practices
-- `security-auditor`: security audits, compliance, risk evaluation
+Скіли (встановлюються з `agents/shared/skills/`, джерело — `~/.pi/agent/skills/`):
+
+| Скіл | Коли |
+|---|---|
+| `codebase-search` | Пошук по кодовій базі перед читанням/редагуванням |
+| `planning` | Розбиття задачі на кроки, карта файлів |
+| `architect` | Залежності, impact-аналіз, план рефакторингу |
+| `python` | Python 3.12+, type hints, data contracts |
+| `debugging` | Root-cause: гіпотеза → перевірка, логи/стек-трейси |
+| `testing` | Тести загалом: крайові випадки, fixtures, mocks |
+| `testing_python` | pytest для Python |
+| `review` | Post-edit аудит, вердикт SHIP / NO-SHIP |
+| `review_python` | Строге Python-рев'ю: баги, безпека, продуктивність, типи |
+| `refactoring` | Рефакторинг у 4 фази без behavior drift |
+| `docker` | Docker-образи: кеш, multi-stage, non-root |
+| `documentation` | README, docstrings, API-документація |
+
+Агенти — **не передвстановлюються**. Встановлюй за потреби через `/project-agents add <категорія>/<агент>` (каталог: `agents/pi/plugins/agents.txt`):
+
+| Агент | Категорія | Скіл-партнер |
+|---|---|---|
+| `search-specialist` | `10-research-analysis` | `codebase-search` / `architect` |
+| `refactoring-specialist` | `06-developer-experience` | `refactoring` |
+| `python-pro` | `02-language-specialists` | `python` |
+| `docker-expert` | `03-infrastructure` | `docker` |
+| `debugger` | `04-quality-security` | `debugging` |
+| `test-automator` | `04-quality-security` | `testing` / `testing_python` |
+| `surgeon-reviewer` | `04-quality-security` | `review` / `review_python` |
+| `documentation-engineer` | `06-developer-experience` | `documentation` |
+| `code-reviewer` | `04-quality-security` | `review` / `review_python` |
+| `security-auditor` | `04-quality-security` | — (скіла немає) |
+
+## 8. Зовнішні інтеграції (MCP)
+
+Для документації бібліотек і code examples використовуй Context7 MCP (tools `mcp__context7__resolve_library_id`, `mcp__context7__query_docs`): спершу resolve library ID, потім query docs; якщо library ID уже відомий — пропускай resolve. Один запит = одна тема документації; вказуй версію бібліотеки, якщо вона важлива.

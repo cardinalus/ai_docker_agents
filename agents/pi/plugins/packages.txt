@@ -1,7 +1,11 @@
-# npm-пакети pi для реєстрації в settings.json полів 'packages' (порядок install-plugins.sh).
-# У цьому стекі пакети встановлені в образ; список збережено як довідку.
-# npm-пакети Pi для реєстрації у settings.json (по одному на рядок).
-# Формат — як аргумент `pi install`. Рядки з '#' та порожні ігноруються.
-# Сам пакет має бути встановлений у Docker-образ (див. Dockerfile в install-pi-stack.sh).
-npm:@tintinweb/pi-subagents
-npm:pi-smart-compact
+# npm-пакети pi — ЖИВЕ джерело істини для поля "packages" у settings.json.
+# Читається agents/pi/pid.sh (перезаписує settings.json при кожному запуску)
+# і agents/pi/seed-state.sh (шаблон першого сідингу тома).
+# Формат: один запис на рядок, як аргумент `pi install`; '#' і порожні рядки
+# ігноруються. Версії ПІНІТИ точно (npm:<pkg>@<ver>) — без тихих дрифтів.
+#
+# УВАГА: пакети встановлює сам pi у <agentDir>/npm (~/.pi/agent/npm) на старті
+# за декларацією в settings.json. Глобальний `npm install -g` у Dockerfile
+# pi НЕ бачить, а volume pi-agent-state прикриває /home/node/.pi в образі —
+# тому запекати пакети в образ не треба і не треба.
+npm:@tintinweb/pi-subagents@0.27.0

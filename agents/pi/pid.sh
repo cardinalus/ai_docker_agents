@@ -169,11 +169,27 @@ fi
 # backslashes can break JSON — escape them defensively anyway.
 json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 
+# Пакети pi: єдине джерело — agents/pi/plugins/packages.txt (один запис на
+# рядок, '#' і порожні рядки ігноруються). pid перезаписує settings.json при
+# кожному запуску, тож саме тут декларація має жити: pi доінсталює пакети
+# у <agentDir>/npm на старті за цим списком. Порожній файл => "packages": [].
+packages_json() {
+  local pkgs="" p
+  if [ -f "$stack_root/agents/pi/plugins/packages.txt" ]; then
+    while IFS= read -r p; do
+      case "$p" in ''|'#'*) continue ;; esac
+      pkgs="${pkgs:+$pkgs, }\"$(json_escape "$p")\""
+    done < "$stack_root/agents/pi/plugins/packages.txt"
+  fi
+  printf '[%s]' "$pkgs"
+}
+
 tmp_settings="$(mktemp)"
 {
   printf '{\n'
   printf '  "defaultProvider": "splash",\n'
   printf '  "defaultModel": "%s",\n' "$(json_escape "$model_id")"
+  printf '  "packages": %s,\n' "$(packages_json)"
   printf '  "compaction": {\n'
   printf '    "enabled": true,\n'
   printf '    "reserveTokens": %s,\n' "$tuning_reserve"

@@ -55,7 +55,7 @@ SIGTERM splash (graceful drain) + видалення маркера
 |---|---|---|
 | Хост | `~/.local/bin/pic`, `~/.local/bin/pid` | лончери (install.sh; попередня версія лишається як `.bak`) |
 | Хост | `~/.claude/settings.json` | запис `statusLine` (⚡ tok/s; бек-ап `.bak-agent-stack`; чужий statusLine не чіпається) |
-| Хост | `~/.claude/skills/` | дефолтні skills стеку + маніфест `.agent-stack-skills`; власні skills користувача не чіпаються |
+| Томи | `~/.claude/skills/`, `~/.pi/agent/skills/` (у контейнерах) | дефолтні skills стеку з `agents/shared/skills/`; на хост skills не встановлюються |
 | Хост | `~/.local/share/claude-agent-stack/` | копія `lib/`, `catalog/`, `agents/`, `.env.example` |
 | Хост | один запис PATH у `~/.zshrc` | маркер `# agent-stack PATH` + рядок export |
 | Хост (опційно) | `.env` | у каталозі проєкту (`$PWD/.env`, має пріоритет) або в корені стеку |
@@ -110,9 +110,9 @@ docker run --rm -v claude-agent-state:/data alpine sh   # далі: ls /data, ta
 3. Питає дефолтну модель (інтерактивний вибір зі списку каталогу; або `--default-model <slug>`; без TTY — зберігає наявну з `agent-stack.conf` або бере першу з каталогу) і записує її у `~/.local/share/claude-agent-stack/agent-stack.conf` (`DEFAULT_MODEL=<slug>`).
 4. Створює томи (`agent-shared` + залежно від `--agent`).
 5. Будує образи `claude-agent` / `pi-agent` (передає ЛИШЕ ARG `NPM_CACHE_BUST`; пропускається з `--skip-image-build`). Обидва Dockerfile ТАКОЖ приймають `--build-arg`-піни для відтворюваних збірок — `NODE_IMAGE`, `CLAUDE_CODE_VERSION` / `PI_VERSION`, `UV_IMAGE`, `DOCKER_CLI_IMAGE` (дефолти = latest) — але install.sh їх НЕ передає: піни для ручних `docker build`.
-6. Сіє томи стану: `claude-agent-state` — дефолтними skills (`agents/claude/seed-claude-state.sh`), `pi-agent-state` — плагінами pi (`seed-state.sh`).
+6. Сіє томи стану: `claude-agent-state` і `pi-agent-state` — дефолтними skills із спільного `agents/shared/skills/` (`agents/claude/seed-claude-state.sh`, `seed-state.sh`); pi додатково отримує плагіни pi.
 7. Встановлює лончери `~/.local/bin/pic`, `~/.local/bin/pid` (`.bak` старої версії; smoke-тест `--help`).
-8. Налаштовує **Claude Code на хості**: (а) merge-копіює дефолтні skills у `~/.claude/skills/` (однакові імена перезаписуються, власні skills користувача ніколи не видаляються; маніфест `.agent-stack-skills` для surgical-uninstall); (б) statusLine (⚡ tok/s — хост-аналог pi-розширення `speed-meter`): обережний merge у `~/.claude/settings.json` через node (бек-ап `.bak-agent-stack`; ВЛАСНИЙ statusLine користувача ніколи не перезаписується — лише попередження; без node — інструкція вручну).
+8. Налаштовує **statusLine на хості** (⚡ tok/s — хост-аналог pi-розширення `speed-meter`): обережний merge у `~/.claude/settings.json` через node (бек-ап `.bak-agent-stack`; ВЛАСНИЙ statusLine користувача ніколи не перезаписується — лише попередження; без node — інструкція вручну). Skills на хост не встановлюються — лише у томи (крок 6).
 9. Додає запис PATH у `~/.zshrc` (пропускає, якщо `~/.local/bin` уже у PATH).
 10. Створює `.env` з `.env.example` (chmod 600) і попереджає про старі аліаси `pic`/`pid`.
 
@@ -274,17 +274,16 @@ catalog/generate-models.sh --prev <old.conf> --out <new.conf>   # з merge
 │   │   ├── pic.sh       # лончер pic
 │   │   ├── seed-claude-state.sh  # сідинг дефолтних skills у claude-agent-state
 │   │   ├── plugins/
-│   │   │   ├── skills/  # дефолтні skills Claude Code (codebase-search, planning,
-│   │   │   │            # refactoring, python, docker, debugging, testing,
-│   │   │   │            # review, documentation)
-│   │   │   └── speed-statusline.js  # statusLine для Claude Code: ⚡ tok/s (host-side)
+│   │   │   │   └── speed-statusline.js  # statusLine для Claude Code: ⚡ tok/s (host-side)
 │   │   └── Dockerfile   # образ claude-agent (@anthropic-ai/claude-code)
 │   └── pi/
 │       ├── pid.sh       # лончер pid
 │       ├── pi-models.conf  # pi-tuning на slug
 │       ├── seed-state.sh   # сідинг плагінів у pi-agent-state
 │       ├── Dockerfile   # образ pi-agent (@earendil-works/pi-coding-agent)
-│       └── plugins/     # extensions/, skills/, AGENTS.md (+ README.md, довідкові txt)
+│       └── plugins/     # extensions/, AGENTS.md (+ README.md, довідкові txt)
+│   └── shared/
+│       └── skills/     # спільні дефолтні skills pi + claude (12 скілів, англійською)
 └── tests/
     ├── run.sh           # офлайн-тести
     ├── mock_docker.sh   # моки docker/splash/curl (curl — і README-фікстури)
@@ -313,7 +312,7 @@ bash tests/run.sh        # з кореня репозиторію; 38 тест-�
 - `~/.local/bin/pic`, `~/.local/bin/pid` (і `.bak`);
 - запис PATH з `~/.zshrc` (резервна копія: `~/.zshrc.bak-agent-stack`);
 - запис `statusLine` з `~/.claude/settings.json` — ЛИШЕ якщо він вказує на наш `speed-statusline.js` (сurgical-видалення ключа, бек-ап `.bak-agent-stack`; чужий statusLine не чіпається);
-- дефолтні skills з `~/.claude/skills/` — ЛИШЕ ті, що в маніфесті `.agent-stack-skills` (власні skills користувача не чіпаються; без маніфесту — нічого не видаляється);
+- legacy: дефолтні skills з `~/.claude/skills/` з попередніх інсталяцій — ЛИШЕ ті, що в маніфесті `.agent-stack-skills` (власні skills користувача не чіпаються; без маніфесту — нічого не видаляється; нові інсталяції хост-скілів не пишуть);
 - `~/.local/share/claude-agent-stack/`;
 - за прапорцями: образи (`--purge-images`) та томи (`--purge-volumes`; в інтерактивному режимі питає підтвердження, у неінтерактивному — вимагає `--yes`). `--purge-volumes` поважає `--agent`: `claude` — лише `claude-agent-state`, `pi` — лише `pi-agent-state`, обидва — усі три, включно з `agent-shared` (маркери власності; видаляється лише разом з обома).
 
@@ -321,6 +320,6 @@ bash tests/run.sh        # з кореня репозиторію; 38 тест-�
 
 ## Подяки / атрибуція
 
-- Плагіни pi (`agents/pi/plugins/`: extensions, skills, `AGENTS.md`) перенесено з **cardinalus/pi_docker_agent**, commit `c799506b291097cd4709261ab1b312beba111eb6` (2026-12-12).
+- Плагіни pi (`agents/pi/plugins/`: extensions, `AGENTS.md`) перенесено з **cardinalus/pi_docker_agent**, commit `c799506b291097cd4709261ab1b312beba111eb6` (2026-12-12); skills тепер спільні з Claude Code у `agents/shared/skills/`.
 - Документація splash — **incoai/splash**: `docs/server.md` (у т.ч. `--idle-release`), `docs/api.md` (у т.ч. `POST /v1/memory/release`).
 - Патерни `.env`-парсингу (hard-parser, chmod-before-mv, deny-list) та лончерів — pi_docker_agent.

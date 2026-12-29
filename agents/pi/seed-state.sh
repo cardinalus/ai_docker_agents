@@ -4,7 +4,7 @@
 #
 # Що сідає:
 #   - plugins/extensions/*.ts   -> /home/node/.pi/agent/extensions/
-#   - plugins/skills/           -> /home/node/.pi/agent/skills/
+#   - agents/shared/skills/     -> /home/node/.pi/agent/skills/ (спільні з claude)
 #   - plugins/AGENTS.md         -> /home/node/.pi/agent/AGENTS.md
 #   - agent/settings.json       -> ЛИШЕ якщо відсутній (дефолт splash)
 #   - agent/models.json         -> ЛИШЕ якщо відсутній (дефолт splash)
@@ -59,7 +59,15 @@ if [ ! -d "$PLUGIN_SRC" ]; then
   exit 1
 fi
 
-for required in extensions skills AGENTS.md; do
+SKILLS_SRC="$STACK_ROOT/agents/shared/skills"
+if [ ! -d "$SKILLS_SRC" ]; then
+  echo "❌ Не знайдено каталог shared skills: $SKILLS_SRC" >&2
+  echo "   Встановіть стек (AGENT_STACK_HOME) або перевірте, що" >&2
+  echo "   agents/shared/skills/ існує поряд із цим скриптом." >&2
+  exit 1
+fi
+
+for required in extensions AGENTS.md; do
   if [ ! -e "$PLUGIN_SRC/$required" ]; then
     echo "❌ У $PLUGIN_SRC відсутній '$required' — сідинг неможливий." >&2
     exit 1
@@ -76,19 +84,23 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 # Shell-скрипт, що виконується УНІТРИ helper-контейнера (busybox sh):
-# копіює extensions/skills/AGENTS.md та створює дефолтні JSON ЛИШЕ якщо
+# копіює extensions/AGENTS.md (з plugins) та skills (зі shared) і створює дефолтні JSON ЛИШЕ якщо
 # вони відсутні (користувацькі зміни ніколи не перезаписуються).
 SEED_SH=$(cat <<'SEED_EOF'
 set -eu
 mkdir -p /s/agent/extensions /s/agent/skills
 cp -r /src/extensions/. /s/agent/extensions/
-cp -r /src/skills/. /s/agent/skills/
+# Legacy names renamed to review_python/testing_python: drop stale copies
+# (user-owned skills with other names are never touched).
+rm -rf /s/agent/skills/reviewer /s/agent/skills/tester
+cp -r /skills-src/. /s/agent/skills/
 cp /src/AGENTS.md /s/agent/AGENTS.md
 if [ ! -f /s/agent/settings.json ]; then
   cat > /s/agent/settings.json <<'JSON_EOF'
 {
   "defaultProvider": "splash",
   "defaultModel": "__DEFAULT_MODEL__",
+  "packages": __PACKAGES_JSON__,
   "compaction": {
     "enabled": true,
     "reserveTokens": 6554,
@@ -133,6 +145,17 @@ SEED_EOF
 # Підставляємо значення моделі (єдине місце, де вони потрібні)
 SEED_SH="${SEED_SH//__DEFAULT_MODEL__/$DEFAULT_MODEL}"
 SEED_SH="${SEED_SH//__DEFAULT_MODEL_NAME__/$DEFAULT_MODEL_NAME}"
+# Пакети pi: парсимо хост-копію plugins/packages.txt ('#' і порожні рядки
+# ігноруються) у JSON-масив для дефолтного settings.json. pid.sh генерує той
+# самий список при кожному запуску, тож це лише шаблон першого сідингу.
+PI_PACKAGES_JSON=""
+if [ -f "$PLUGIN_SRC/packages.txt" ]; then
+  while IFS= read -r _pkg; do
+    case "$_pkg" in ''|'#'*) continue ;; esac
+    PI_PACKAGES_JSON="${PI_PACKAGES_JSON:+$PI_PACKAGES_JSON, }\"$_pkg\""
+  done < "$PLUGIN_SRC/packages.txt"
+fi
+SEED_SH="${SEED_SH//__PACKAGES_JSON__/[$PI_PACKAGES_JSON]}"
 # Helper containers run as root; hand ownership of the agent state dir to
 # uid 1000 (the `node` user of the pi image) or PI_HOME writes fail EACCES.
 SEED_SH="${SEED_SH}"$'\n'"chown -R 1000:1000 /s/agent"
@@ -140,6 +163,7 @@ SEED_SH="${SEED_SH}"$'\n'"chown -R 1000:1000 /s/agent"
 DOCKER_RUN_CMD=(docker run --rm
   -v "${VOLUME_NAME}:/s"
   -v "${PLUGIN_SRC}:/src:ro"
+  -v "${SKILLS_SRC}:/skills-src:ro"
   "$SEED_IMAGE" sh -c "$SEED_SH")
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -166,7 +190,7 @@ echo "📦 Сідинг плагінів pi у volume '$VOLUME_NAME'..."
 echo "  -> Переконаюсь, що volume існує..."
 docker volume create "$VOLUME_NAME" >/dev/null
 
-echo "  -> Копіюю extensions/skills/AGENTS.md та дефолтний конфіг..."
+echo "  -> Копіюю extensions/AGENTS.md (plugins), shared skills та дефолтний конфіг..."
 "${DOCKER_RUN_CMD[@]}"
 
 echo ""

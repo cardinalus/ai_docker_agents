@@ -1,11 +1,11 @@
 ---
 name: review
-description: Post-edit code audit: concise findings (file:line, severity HIGH/MEDIUM/LOW, ready fix) and a SHIP/NO-SHIP verdict. Complements the built-in /code-review.
+description: Post-edit code audit: concise findings (file:line, severity HIGH/MEDIUM/LOW, ready fix) and a SHIP/NO-SHIP verdict. Use when auditing changes after they are made.
 ---
 
 # Post-Edit Review
 
-Audit changes after they are made. The built-in `/code-review` covers pre-merge review; this skill is the post-edit audit with an explicit verdict.
+Audit changes after they are made. This is a post-edit audit with an explicit verdict; pre-merge review is a separate concern.
 
 Rules:
 

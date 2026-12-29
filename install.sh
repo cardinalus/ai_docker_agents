@@ -331,8 +331,12 @@ else
 fi
 
 # --- 6/10. State-volume seeding ------------------------------------------------------------
-# claude-agent-state: дефолтні skills (plugins/skills -> <config>/skills)
-# pi-agent-state:     плагіни pi (extensions/skills/AGENTS.md + дефолтний конфіг)
+# claude-agent-state: дефолтні skills (agents/shared/skills -> <config>/skills)
+# pi-agent-state:     плагіни pi (extensions/skills/AGENTS.md + дефолтний конфіг).
+#                     Дефолтний settings.json оголошує пакети з plugins/packages.txt
+#                     (напр. @tintinweb/pi-subagents); pid.sh перезаписує той самий
+#                     список при кожному запуску, тож окремого `pi install` не треба,
+#                     а образ перебудовувати не потрібно.
 step "6/10" "Сідинг томів стану..."
 if [ "$WANT_CLAUDE" -eq 1 ]; then
   if [ "$HAVE_DOCKER" -eq 1 ]; then
@@ -395,45 +399,15 @@ if [ "$WANT_PI" -eq 1 ]; then
   fi
 fi
 
-# --- 8/10. Claude Code (host): default skills + statusLine ------------------------------
-# 1) skills: merge-copy agents/claude/plugins/skills/ у ~/.claude/skills/ —
-#    однакові імена перезаписуються, ЧУЖІ (власні) skills користувача ніколи
-#    не видаляються; маніфест .agent-stack-skills забезпечує surgical uninstall.
-# 2) statusLine: wires agents/claude/plugins/speed-statusline.js (⚡ tok/s analog
+# --- 8/10. Claude Code (host): statusLine -------------------------------------------------
+# Skills install only inside containers (state-volume seeding, step 6/10);
+# no host copies are written. statusLine: wires agents/claude/plugins/speed-statusline.js (⚡ tok/s analog
 #    of the pi speed-meter extension) into ~/.claude/settings.json. Conservative
 #    merge via node:
 #      - no node            -> warn with manual instructions, continue;
 #      - user has a DIFFERENT statusLine -> warn and skip (never clobber);
 #      - absent / already ours -> set/refresh, backing the file up once first.
-step "8/10" "Налаштування Claude Code (host): skills + statusLine..."
-SKILLS_SRC="$INSTALL_DIR/agents/claude/plugins/skills"
-HOST_SKILLS="$HOME/.claude/skills"
-SKILLS_MANIFEST="$HOST_SKILLS/.agent-stack-skills"
-if [ "$WANT_CLAUDE" -eq 1 ]; then
-  if [ -d "$SKILLS_SRC" ]; then
-    mkdir -p "$HOST_SKILLS"
-    copied=0
-    for skill_dir in "$SKILLS_SRC"/*/; do
-      [ -d "$skill_dir" ] || continue
-      skill_name="$(basename "$skill_dir")"
-      mkdir -p "$HOST_SKILLS/$skill_name"
-      cp -R "${skill_dir}." "$HOST_SKILLS/$skill_name/"
-      copied=$((copied + 1))
-    done
-    # Маніфест = імена skills, якими володіє стек (uninstall видаляє ЛИШЕ їх).
-    {
-      printf '# agent-stack skills manifest (install.sh; surgical uninstall)\n'
-      for skill_dir in "$SKILLS_SRC"/*/; do
-        [ -d "$skill_dir" ] || continue
-        basename "$skill_dir"
-      done
-    } > "$SKILLS_MANIFEST"
-    info "дефолтні skills скопійовано у $HOST_SKILLS ($copied шт.) + маніфест"
-  else
-    warn "$SKILLS_SRC не знайдено — host-skills пропущено"
-  fi
-fi
-
+step "8/10" "Налаштування Claude Code (host): statusLine..."
 CLAUDE_SETTINGS="$HOME/.claude/settings.json"
 STATUSLINE_SRC="$INSTALL_DIR/agents/claude/plugins/speed-statusline.js"
 if [ "$WANT_CLAUDE" -ne 1 ]; then

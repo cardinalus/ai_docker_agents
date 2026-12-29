@@ -4,7 +4,7 @@
 # /home/node/.claude; персональні skills живуть у <config>/skills/).
 #
 # Що сіє:
-#   - plugins/skills/                -> /home/node/.claude/skills/ (перезаписується)
+#   - agents/shared/skills/          -> /home/node/.claude/skills/ (перезаписується; спільні з pi)
 #   - plugins/AGENTS.md              -> /home/node/.claude/CLAUDE.md (ЛИШЕ якщо відсутній)
 #   - plugins/hooks/*.js             -> /home/node/.claude/hooks/  (кожен файл copy-if-absent)
 #   - plugins/agent-stack-settings.json -> корінь config-dir      (ЛИШЕ якщо відсутній)
@@ -51,7 +51,7 @@ if [ -n "${AGENT_STACK_HOME:-}" ]; then
   STACK_ROOT="$AGENT_STACK_HOME"
 else
   DEV_CANDIDATE="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd || true)"
-  if [ -n "$DEV_CANDIDATE" ] && [ -d "$DEV_CANDIDATE/agents/claude/plugins/skills" ]; then
+  if [ -n "$DEV_CANDIDATE" ] && [ -d "$DEV_CANDIDATE/agents/shared/skills" ]; then
     STACK_ROOT="$DEV_CANDIDATE"
   else
     STACK_ROOT="$HOME/.local/share/claude-agent-stack"
@@ -59,12 +59,12 @@ else
 fi
 
 PLUGINS_SRC="$STACK_ROOT/agents/claude/plugins"
-SKILLS_SRC="$PLUGINS_SRC/skills"
+SKILLS_SRC="$STACK_ROOT/agents/shared/skills"
 AGENTS_SRC="$PLUGINS_SRC/AGENTS.md"
 if [ ! -d "$SKILLS_SRC" ]; then
   echo "❌ Не знайдено каталог skills: $SKILLS_SRC" >&2
   echo "   Встановіть стек (AGENT_STACK_HOME) або перевірте, що" >&2
-  echo "   agents/claude/plugins/skills/ існує поряд із цим скриптом." >&2
+  echo "   agents/shared/skills/ існує поряд із цим скриптом." >&2
   exit 1
 fi
 # AGENTS.md — опціональний: сіється лише якщо присутній у пакеті.
@@ -80,7 +80,7 @@ fi
 SEED_SH=$(cat <<'SEED_EOF'
 set -eu
 mkdir -p /s/skills
-cp -r /src/skills/. /s/skills/
+cp -r /skills-src/. /s/skills/
 chown -R 1000:1000 /s/skills
 # Глобальні правила: copy-if-absent. CLAUDE.md у корені config-dir —
 # user-level інструкції Claude Code; власну версію користувача не
@@ -112,6 +112,7 @@ SEED_EOF
 DOCKER_RUN_CMD=(docker run --rm
   -v "${VOLUME_NAME}:/s"
   -v "${PLUGINS_SRC}:/src:ro"
+  -v "${SKILLS_SRC}:/skills-src:ro"
   "$SEED_IMAGE" sh -c "$SEED_SH")
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -122,7 +123,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   printf ' %q' "${DOCKER_RUN_CMD[@]}"
   printf '\n'
   echo
-  echo "(де $SEED_SH — тіло сідингу; $PLUGINS_SRC -> /src:ro;"
+  echo "(де $SEED_SH — тіло сідингу; $PLUGINS_SRC -> /src:ro, $SKILLS_SRC -> /skills-src:ro;"
   echo " skills -> /s/skills (перезапис); AGENTS.md -> /s/CLAUDE.md, hooks/*.js -> /s/hooks/,"
   echo " agent-stack-settings.json — всі copy-if-absent)"
   exit 0
@@ -146,7 +147,7 @@ echo "📦 Сідинг дефолтних файлів Claude Code у volume '$
 echo "  -> Переконаюсь, що volume існує..."
 docker volume create "$VOLUME_NAME" >/dev/null
 
-echo "  -> Копіюю plugins/skills/ у /s/skills..."
+echo "  -> Копіюю shared/skills/ у /s/skills..."
 if [ -n "$AGENTS_SRC" ]; then
   echo "  -> Копіюю plugins/AGENTS.md у /s/CLAUDE.md (лише якщо /s/CLAUDE.md відсутній)..."
 fi

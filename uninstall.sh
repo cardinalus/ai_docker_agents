@@ -158,9 +158,10 @@ else
   esac
 fi
 
-# --- 4b. Host skills (~/.claude/skills) --------------------------------------------------------
-# Removes ONLY the skills recorded in the stack manifest (.agent-stack-skills,
-# written by install.sh). The user's own skills are never touched; without a
+# --- 4b. Host skills (~/.claude/skills) — LEGACY cleanup ---------------------------------------
+# install.sh no longer writes host skills; this only removes leftovers from
+# older installs, recorded in the stack manifest (.agent-stack-skills).
+# Removes ONLY the skills recorded in the stack manifest. The user's own skills are never touched; without a
 # manifest nothing is removed.
 HOST_SKILLS="$HOME/.claude/skills"
 SKILLS_MANIFEST="$HOST_SKILLS/.agent-stack-skills"
